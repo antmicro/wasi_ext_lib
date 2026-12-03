@@ -628,9 +628,10 @@ void errx(int status, const char* format, ...) {
 }
 
 // Prompt
-
+// jswasi has no /dev/tty yet, so default to the first hterm terminal.
+// TODO: Change back to "/dev/tty" once jswasi resolves it.
 #ifndef _PATH_TTY
-#define _PATH_TTY "/dev/tty"
+#define _PATH_TTY "/dev/ttyH0"
 #endif
 
 // From OpenBSD's readpassphrase.c - modified
