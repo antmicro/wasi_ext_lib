@@ -44,7 +44,7 @@ int wasi_ext_tcsetattr(int fd, int act, const struct termios *tio)
         break;
     }
     case TCSAFLUSH: {
-        return -ENOTSUP;
+        cmd = TCSETSF;
         break;
     }
     default: {
