@@ -37,7 +37,7 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v7
       - name: Build
-        run: cargo build --target wasm32-wasip1 --release --features hterm
+        run: cargo build --target wasm32-wasip1 --release --all-features
       - name: Build threads
         run: RUSTFLAGS="-C target-feature=-crt-static,+atomics,+bulk-memory,+mutable-globals -C link-arg=--max-memory=4294967296" cargo build --target wasm32-wasip1-threads --release --features hterm
       - name: Run C linter
