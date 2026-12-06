@@ -45,11 +45,7 @@ jobs:
         run: cd c_lib && ${WASI_SDK_PATH}/bin/clang-format --style=file --dry-run -Werror *.[ch]
       - name: Run Rust linter
         run: |
-          cargo clippy --target wasm32-wasip1 --release -- -Dwarnings
-          cargo clippy --target wasm32-wasip1-threads --release -- -Dwarnings
-      - name: Run Rust linter with hterm feature
-        run: |
-          cargo clippy --target wasm32-wasip1 --features hterm --release -- -Dwarnings
-          cargo clippy --target wasm32-wasip1-threads --features hterm --release -- -Dwarnings
+          cargo clippy --target wasm32-wasip1 --all-features --release -- -Dwarnings
+          cargo clippy --target wasm32-wasip1-threads --all-features --release -- -Dwarnings
       - name: Run Rust formater
         run: cargo fmt --check
