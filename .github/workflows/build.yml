@@ -18,7 +18,6 @@ jobs:
       WASI_SDK_VERSION_FULL: "33.0"
       WASI_SDK_HASH: "0ba8b5bfaeb2adf3f29bab5841d76cf5318ab8e1642ea195f88baba1abd47bce"
       WASI_SDK_PATH: "/opt/wasi-sdk"
-      CC: "/opt/wasi-sdk/bin/clang"
     steps:
       - name: Install dependencies
         run: |
