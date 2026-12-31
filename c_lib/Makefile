@@ -27,6 +27,14 @@ wasi_c_sup.o: $(bin_dir) wasi_ext_lib.o wasi-sdk-path
 # A directory with the library, its headers and the configuration file of clang
 wasi_posix_out := $(bin_dir)/wasi_posix
 
+# The JSON functions get a prefix, because programs can have functions with the
+# same names
+json_functions := append_element append_member check decode delete encode \
+	encode_string find_element find_member first_child mkarray mkbool mknull \
+	mknumber mkobject mkstring prepend_element prepend_member \
+	remove_from_parent stringify validate
+json_prefix := $(foreach f,$(json_functions),-Djson_$(f)=wasi_ext_json_$(f))
+
 wasi_posix: wasi_ext_lib
 	rm -rf $(wasi_posix_out)
 	mkdir -p $(wasi_posix_out)/lib
@@ -38,7 +46,11 @@ wasi_posix: wasi_ext_lib
 		-fno-sanitize-coverage=func,trace-pc -Wno-macro-redefined -Wno-unused-result -Os \
 		-c wasi_posix/wasi_posix.c -o $(bin_dir)/wasi_posix.o
 	$(ar) rcs $(wasi_posix_out)/lib/libwasi_posix.a $(bin_dir)/wasi_posix.o
-	cp $(bin_dir)/libwasi_ext_lib.a $(wasi_posix_out)/lib/
+	$(cc) $(CFLAGS) $(json_prefix) -I $(third_party_dir) -O -c wasi_ext_lib.c -o $(wasi_posix_out)/lib/wasi_ext_lib.o
+	$(cc) $(CFLAGS) $(json_prefix) -O -c $(third_party_dir)/json/json.c -o $(wasi_posix_out)/lib/json.o
+	$(ar) rcs $(wasi_posix_out)/lib/libwasi_ext_lib.a $(wasi_posix_out)/lib/wasi_ext_lib.o \
+		$(wasi_posix_out)/lib/json.o $(bin_dir)/termios.o
+	rm $(wasi_posix_out)/lib/wasi_ext_lib.o $(wasi_posix_out)/lib/json.o
 
 .PHONY: wasi_posix
 
