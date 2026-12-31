@@ -1,0 +1,1391 @@
+/*
+ * Copyright (c) 2026 Antmicro <www.antmicro.com>
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * POSIX functions that wasi-libc does not have, for programs that run on
+ * jswasi. See README.md.
+ *
+ * vfork(): the "child" runs in the parent. All changes that it makes to the
+ * descriptor table, the working directory and the signal handlers are recorded.
+ * exec*() spawns the program in the background, restores the state and jumps
+ * back to vfork(), which then returns the pid.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <limits.h>
+#include <mntent.h>
+#include <netdb.h>
+#include <net/if.h>
+#include <poll.h>
+#include <pwd.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
+#include <sys/sysinfo.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#include <wasi/api.h>
+#include <wasi_ext_lib.h>
+#include <third_party/json/json.h>
+
+extern int __real_open(const char *, int, ...);
+extern int __real_close(int);
+extern int __real_chdir(const char *);
+extern int __real_fcntl(int, int, ...);
+extern _Noreturn void __real__exit(int);
+int __syscall(const char *, char *, uint8_t *, size_t);
+
+static int fail(int e) {
+    errno = e;
+    return -1;
+}
+
+/* ---- raw descriptor operations ---- */
+#define SAVE_FD_MIN 100
+#define MAX_FD 1023
+static int fd_open(int fd) {
+    __wasi_fdstat_t s;
+    return fd >= 0 && __wasi_fd_fdstat_get(fd, &s) == 0;
+}
+static int get_cloexec(int fd) {
+    return (wasi_ext_fcntl(fd, WASI_EXT_F_GETFD, NULL) &
+            WASI_EXT_FDFLAG_CLOEXEC) != 0;
+}
+static void set_cloexec(int fd, int on) {
+    __wasi_fdflags_t f = on ? WASI_EXT_FDFLAG_CLOEXEC : 0;
+    wasi_ext_fcntl(fd, WASI_EXT_F_SETFD, &f);
+}
+static int free_fd(int min) {
+    for (; min < MAX_FD; min++)
+        if (!fd_open(min))
+            return min;
+    return -1;
+}
+
+/* WASI passes the root directory as fd 3, but shell scripts use fd 3 for their
+ * own files. Keep the root directory at ROOT_FD also, and let libc use that
+ * one. */
+#define ROOT_FD 1023
+int __wasilibc_register_preopened_fd(int, const char *);
+__attribute__((constructor(101))) static void move_root(void) {
+    if (!fd_open(ROOT_FD) && __wasi_fd_renumber(3, ROOT_FD))
+        return;
+    __wasilibc_register_preopened_fd(ROOT_FD, "/");
+}
+
+/* ---- vfork ---- */
+struct saved_fd {
+    int fd, copy, cloexec;
+};
+struct frame {
+    jmp_buf jb;
+    int pid, n;
+    struct saved_fd *fds;
+    char *cwd;
+    struct sigaction sig[_NSIG];
+    int pgid;    /* setpgid() of the "child": -1 not called, 0 own group */
+    int session; /* the "child" called setsid() */
+    int tty;     /* tcsetpgrp() of the "child": descriptor or -1 */
+};
+static struct frame frames[4];
+static int depth, last_pid;
+static struct sigaction handlers[_NSIG];
+static void signals_init(void);
+static unsigned handler_mask(int ignored);
+static int interrupted(void);
+
+/* children that this process already knows to be dead */
+struct child {
+    struct child *next;
+    int pid, status;
+};
+static struct child *children;
+static sigset_t blocked, pending;
+static void signals_init(void);
+static void add_child(int pid, int status) {
+    struct child *c = malloc(sizeof *c);
+    *c = (struct child){children, pid, status};
+    children = c;
+}
+
+jmp_buf *wasi_posix_vfork_enter(void) {
+    if (depth == 4)
+        abort();
+    signals_init();
+    struct frame *f = &frames[depth++];
+    f->n = 0;
+    f->fds = NULL;
+    f->cwd = NULL;
+    f->pgid = f->tty = -1;
+    f->session = 0;
+    memcpy(f->sig, handlers, sizeof handlers);
+    return &f->jb;
+}
+pid_t wasi_posix_vfork_pid(void) { return last_pid; }
+
+/* call before the "child" changes fd */
+static void save_fd(int fd) {
+    if (!depth || fd < 0)
+        return;
+    struct frame *f = &frames[depth - 1];
+    for (int i = 0; i < f->n; i++)
+        if (f->fds[i].fd == fd || f->fds[i].copy == fd)
+            return;
+    struct saved_fd s = {fd, -1, 0};
+    if (fd_open(fd)) {
+        s.cloexec = get_cloexec(fd);
+        s.copy = free_fd(SAVE_FD_MIN);
+        __wasi_fd_renumber(fd, s.copy);
+        set_cloexec(s.copy, 1);
+    }
+    f->fds = realloc(f->fds, (f->n + 1) * sizeof s);
+    f->fds[f->n++] = s;
+}
+/* call after the "child" got a new fd */
+static int new_fd(int fd) {
+    if (depth && fd >= 0) {
+        struct frame *f = &frames[depth - 1];
+        for (int i = 0; i < f->n; i++)
+            if (f->fds[i].fd == fd)
+                return fd;
+        f->fds = realloc(f->fds, (f->n + 1) * sizeof *f->fds);
+        f->fds[f->n++] = (struct saved_fd){fd, -1, 0};
+    }
+    return fd;
+}
+
+static _Noreturn void leave(int pid) {
+    struct frame *f = &frames[--depth];
+    for (int i = f->n - 1; i >= 0; i--) {
+        struct saved_fd *s = &f->fds[i];
+        if (s->copy >= 0) {
+            __wasi_fd_renumber(s->copy, s->fd);
+            set_cloexec(s->fd, s->cloexec);
+            __real_close(s->copy);
+        } else if (fd_open(s->fd))
+            __real_close(s->fd);
+    }
+    free(f->fds);
+    if (f->cwd) {
+        __real_chdir(f->cwd);
+        wasi_ext_chdir(f->cwd);
+        free(f->cwd);
+    }
+    memcpy(handlers, f->sig, sizeof handlers);
+    last_pid = pid;
+    longjmp(f->jb, 1);
+}
+
+static int fake_pid =
+    100000; /* a "child" that did not exec has no kernel pid */
+_Noreturn void __wrap__exit(int code) {
+    if (depth) {
+        add_child(++fake_pid, (code & 0xff) << 8);
+        leave(fake_pid);
+    }
+    __real__exit(code);
+}
+
+enum { HANDLED = 1, NO_RESTART = 2 }; /* results of interrupted() */
+static int syscall_ints(const char *name, int *out, size_t size,
+                        const char *fmt, ...) {
+    char args[64];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(args, sizeof args, fmt, ap);
+    va_end(ap);
+    return __syscall(name, args, (uint8_t *)out, size);
+}
+static pid_t kernel_wait(pid_t pid, int *status, int opt) {
+    int r[4] = {0}; /* pid, exit code, signal, 1 if stopped or 2 if continued */
+    int e = syscall_ints("waitpid", r, sizeof r, "{\"pid\":%d,\"options\":%d}",
+                         pid, opt & (WNOHANG | WUNTRACED | WCONTINUED));
+    if (e)
+        return fail(e);
+    *status = r[3] == 2   ? 0xffff
+              : r[3] == 1 ? r[2] << 8 | 0x7f
+              : r[2]      ? r[2]
+                          : (r[1] & 0xff) << 8;
+    return r[0];
+}
+pid_t waitpid(pid_t pid, int *status, int opt) {
+    int st = 0;
+    for (struct child **p = &children, *c; (c = *p); p = &c->next)
+        if (pid <= 0 || c->pid == pid) {
+            int r = c->pid;
+            if (status)
+                *status = c->status;
+            *p = c->next;
+            free(c);
+            return r;
+        }
+    pid_t r;
+    while ((r = kernel_wait(pid, &st, opt)) < 0 && errno == EINTR)
+        if (interrupted() & NO_RESTART)
+            return fail(EINTR);
+    if (r > 0 && status)
+        *status = st;
+    return r;
+}
+pid_t wait(int *s) { return waitpid(-1, s, 0); }
+
+/* init has PID 0 in jswasi, but 0 is not a valid process group in POSIX: show
+ * another number */
+#define INIT_PGRP 0x7ffffffe
+static pid_t pgrp_out(pid_t g) { return g ? g : INIT_PGRP; }
+static pid_t pgrp_in(pid_t g) { return g == INIT_PGRP ? 0 : g; }
+static int setpgid_kernel(pid_t pid, pid_t pgid) {
+    return syscall_ints("setpgid", NULL, 0, "{\"pid\":%d,\"pgid\":%d}", pid,
+                        pgid);
+}
+#define TIOCGPGRP_EXT                                                          \
+    _IOR(0x54, 0x0f, 4) /* with the size, as jswasi needs it */
+#define TIOCSPGRP_EXT _IOW(0x54, 0x10, 4)
+static int set_foreground(int fd, int pgid) {
+    pgid = pgrp_in(pgid);
+    return wasi_ext_ioctl(fd, TIOCSPGRP_EXT, &pgid);
+}
+
+/* a script without "#!" or a binary for another system */
+static int is_executable(const char *path) {
+    unsigned char m[4] = {0};
+    int fd = __real_open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    read(fd, m, 4);
+    __real_close(fd);
+    return !memcmp(m, "\0asm", 4) || !memcmp(m, "#!", 2);
+}
+
+/* wasi_ext_spawn() has no parameters for argv[0] and for the complete
+ * environment */
+static int spawn_program(const char *path, char *const argv[],
+                         char *const envp[], int background, int *pid) {
+    struct frame *f = background ? &frames[depth - 1] : NULL;
+    JsonNode *root = json_mkobject(), *args = json_mkarray(),
+             *env = json_mkobject();
+    json_append_member(root, "path", json_mkstring(path));
+    if (argv[0]) {
+        /* The request must be valid UTF-8. Programs like BusyBox set this bit
+         * in argv[0] when they execute themselves again. */
+        argv[0][0] &= 0x7f;
+        json_append_member(root, "argv0", json_mkstring(argv[0]));
+        for (int i = 1; argv[i]; i++)
+            json_append_element(args, json_mkstring(argv[i]));
+    }
+    json_append_member(root, "args", args);
+    for (; envp && *envp; envp++) {
+        char *eq = strchr(*envp, '=');
+        if (!eq)
+            continue;
+        char *name = strndup(*envp, eq - *envp);
+        json_append_member(env, name, json_mkstring(eq + 1));
+        free(name);
+    }
+    json_append_member(root, "extended_env", env);
+    json_append_member(root, "clear_env", json_mkbool(true));
+    json_append_member(root, "background", json_mkbool(background));
+    json_append_member(root, "exec", json_mkbool(!background));
+    json_append_member(root, "ignored_signals", json_mknumber(handler_mask(1)));
+    if (f && f->pgid >= 0) { /* the program must not start in a wrong group */
+        json_append_member(root, "pgid", json_mknumber(pgrp_in(f->pgid)));
+        json_append_member(root, "session", json_mkbool(f->session));
+        json_append_member(root, "foreground", json_mkbool(f->tty >= 0));
+    }
+    json_append_member(root, "redirects_ptr", json_mknumber(0));
+    json_append_member(root, "n_redirects", json_mknumber(0));
+    char *request = json_stringify(0, root, " ");
+    json_delete(root);
+    int out[2] = {0, -1}; /* error, pid */
+    int rc = __syscall("spawn", request, (uint8_t *)out, sizeof out);
+    free(request);
+    *pid = out[1];
+    return out[0] ? -out[0] : rc;
+}
+
+int execve(const char *path, char *const argv[], char *const envp[]) {
+    struct stat st;
+    char abs[PATH_MAX];
+    if (stat(path, &st))
+        return -1;
+    if (S_ISDIR(st.st_mode))
+        return fail(EACCES);
+    if (path[0] != '/') {
+        if (!getcwd(abs, sizeof abs) ||
+            strlen(abs) + strlen(path) + 2 > sizeof abs)
+            return fail(ENAMETOOLONG);
+        strcat(strcat(abs, "/"), path);
+        path = abs;
+    }
+    if (!is_executable(path))
+        return fail(ENOEXEC);
+    fflush(NULL);
+    /* programs without this library find the root directory only at fd 3 */
+    if (!fd_open(3)) {
+        save_fd(3);
+        __wasi_fd_renumber(ROOT_FD, 3);
+    }
+    int pid = -1;
+    /* exec without vfork: the kernel ends this process together with the new
+     * one */
+    signals_init();
+    int rc = spawn_program(path, argv, envp, depth > 0, &pid);
+    if (!depth)
+        __real__exit(rc < 0 ? 126 : rc);
+    if (pid <= 0)
+        return fail(EAGAIN);
+    leave(pid);
+}
+int execv(const char *p, char *const a[]) { return execve(p, a, environ); }
+int execvpe(const char *file, char *const argv[], char *const envp[]) {
+    if (strchr(file, '/'))
+        return execve(file, argv, envp);
+    const char *p = getenv("PATH");
+    if (!p)
+        p = "/usr/bin:/bin";
+    char buf[PATH_MAX];
+    for (;; p++) {
+        size_t l = strcspn(p, ":");
+        struct stat st;
+        snprintf(buf, sizeof buf, "%.*s%s%s", (int)l, p, l ? "/" : "", file);
+        if (!stat(buf, &st) && !S_ISDIR(st.st_mode))
+            return execve(buf, argv, envp);
+        p += l;
+        if (!*p)
+            return fail(ENOENT);
+    }
+}
+int execvp(const char *f, char *const a[]) { return execvpe(f, a, environ); }
+#define VA_ARGV(first)                                                         \
+    va_list ap;                                                                \
+    int n = 1;                                                                 \
+    va_start(ap, first);                                                       \
+    while (va_arg(ap, char *))                                                 \
+        n++;                                                                   \
+    va_end(ap);                                                                \
+    char *argv[n + 1];                                                         \
+    argv[0] = (char *)first;                                                   \
+    va_start(ap, first);                                                       \
+    for (int i = 1; i <= n; i++)                                               \
+        argv[i] = va_arg(ap, char *);                                          \
+    va_end(ap)
+int execl(const char *p, const char *a, ...) {
+    VA_ARGV(a);
+    return execv(p, argv);
+}
+int execlp(const char *p, const char *a, ...) {
+    VA_ARGV(a);
+    return execvp(p, argv);
+}
+static int my_pid = -1;
+
+/* ---- fork ----
+ * The child has a copy of the memory, but its WebAssembly stack is empty, so it
+ * can not return from this function. It calls child(arg) instead, and exits
+ * when that function returns. Data on the stack of the parent is in the memory,
+ * so pointers to it are valid in the child. */
+struct fork_state {
+    _Alignas(16) void (*child)(void *);
+    void *arg;
+};
+
+pid_t wasi_posix_fork(void (*child)(void *), void *arg) {
+    struct fork_state s = {child, arg};
+    int pid;
+    if (depth)
+        return fail(ENOSYS); /* not in the "child" of vfork() */
+    signals_init();
+    int e = syscall_ints("fork", &pid, sizeof pid, "{\"arg\":%d}",
+                         (int)(intptr_t)&s);
+    return e ? fail(e) : pid;
+}
+__attribute__((used)) static void fork_child(int pid, struct fork_state *s) {
+    my_pid = pid;
+    children = NULL;
+    pending = 0;
+    s->child(s->arg);
+    exit(0);
+}
+/* The kernel starts the child here. The stack continues below the state in the
+ * frame of wasi_posix_fork(). */
+__asm__(".globaltype __stack_pointer, i32\n"
+        ".functype fork_child (i32, i32) -> ()\n"
+        ".globl wasi_fork_start\n"
+        ".type wasi_fork_start,@function\n"
+        ".export_name wasi_fork_start, wasi_fork_start\n"
+        "wasi_fork_start:\n"
+        ".functype wasi_fork_start (i32, i32) -> ()\n"
+        "local.get 1\n"
+        "global.set __stack_pointer\n"
+        "local.get 0\n"
+        "local.get 1\n"
+        "call fork_child\n"
+        "end_function\n");
+/* A child that returns from fork() is impossible, see wasi_posix_fork() */
+pid_t fork(void) { return fail(ENOSYS); }
+
+/* ---- descriptors ---- */
+int __wrap_open(const char *path, int flags, ...) {
+    int fd = __real_open(path, flags, 0666);
+    /* POSIX: the lowest free number. The shell needs it after close(0), the
+     * kernel takes any. */
+    int low = depth && fd > 0 ? free_fd(0) : -1;
+    if (low >= 0 && low < fd) {
+        int cloexec = get_cloexec(fd);
+        __wasi_fd_renumber(fd, low);
+        __real_close(fd);
+        if (cloexec)
+            set_cloexec(low, 1);
+        fd = low;
+    }
+    return new_fd(fd);
+}
+int __wrap_close(int fd) {
+    save_fd(fd);
+    return __real_close(fd);
+}
+int dup2(int from, int to) {
+    if (!fd_open(from))
+        return fail(EBADF);
+    if (from == to)
+        return to;
+    save_fd(to);
+    int e = __wasi_fd_renumber(from, to); /* dup2 semantics in jswasi */
+    return e ? fail(e) : to;
+}
+static int dup_min(int fd, int min, int cloexec) {
+    if (!fd_open(fd))
+        return fail(EBADF);
+    int to = free_fd(min);
+    if (to < 0)
+        return fail(EMFILE);
+    int e = __wasi_fd_renumber(fd, to);
+    if (e)
+        return fail(e);
+    if (cloexec)
+        set_cloexec(to, 1);
+    return new_fd(to);
+}
+int dup(int fd) { return dup_min(fd, 0, 0); }
+int __wrap_fcntl(int fd, int cmd, ...) {
+    va_list ap;
+    va_start(ap, cmd);
+    int arg = va_arg(ap, int);
+    va_end(ap);
+    switch (cmd) {
+    case F_DUPFD:
+        return dup_min(fd, arg, 0);
+    case F_DUPFD_CLOEXEC:
+        return dup_min(fd, arg, 1);
+    case F_GETFD:
+        return fd_open(fd) ? get_cloexec(fd) : fail(EBADF);
+    case F_SETFD:
+        if (!fd_open(fd))
+            return fail(EBADF);
+        set_cloexec(fd, arg & 1);
+        return 0;
+    }
+    return __real_fcntl(fd, cmd, arg);
+}
+/* FIFO mode with a size limit and EPIPE, as for a POSIX pipe */
+#define FIFOSPIPE _IOW(0, 3, 4)
+int pipe(int p[2]) {
+    static int n;
+    char path[64];
+    int one = 1, e;
+    snprintf(path, sizeof path, "/dev/pipe-%d-%d", getpid(), n++);
+    if ((e = wasi_ext_mknod(path, -1)))
+        return fail(e);
+    p[0] = __wrap_open(path, O_RDONLY);
+    p[1] = __wrap_open(path, O_WRONLY);
+    if (p[0] < 0 || p[1] < 0)
+        return -1;
+    wasi_ext_ioctl(p[0], FIFOSCLOSERM, &one);
+    wasi_ext_ioctl(p[0], FIFOSPIPE, &one);
+    return 0;
+}
+int __wrap_isatty(int fd) {
+    if (!fd_open(fd)) {
+        errno = EBADF;
+        return 0;
+    }
+    if (wasi_ext_isatty(fd) == 1)
+        return 1;
+    errno = ENOTTY;
+    return 0;
+}
+/* wasi-libc does not see a terminal if the descriptor has the rights to seek */
+__attribute__((constructor)) static void set_buffers(void) {
+    static char buf[16384];
+    if (__wrap_isatty(1))
+        setvbuf(stdout, NULL, _IOLBF, 0);
+    else
+        setvbuf(stdout, buf, _IOFBF,
+                sizeof buf); /* 1 KB in wasi-libc: too many system calls */
+}
+/* Reads, writes and waits, also from stdio and sleep(), use these functions.
+ * The kernel returns EINTR if there is a signal with a handler. */
+#define WASI_WRAP(name, params, args, stop)                                    \
+    __wasi_errno_t __real___wasi_##name params;                                \
+    static __wasi_errno_t restart_##name params {                              \
+        for (;;) {                                                             \
+            __wasi_errno_t e = __real___wasi_##name args;                      \
+            if (e != __WASI_ERRNO_INTR || (interrupted() & (stop)))            \
+                return e;                                                      \
+        }                                                                      \
+    }
+WASI_WRAP(fd_read,
+          (__wasi_fd_t fd, const __wasi_iovec_t *v, size_t n,
+           __wasi_size_t *done),
+          (fd, v, n, done), NO_RESTART)
+WASI_WRAP(fd_write,
+          (__wasi_fd_t fd, const __wasi_ciovec_t *v, size_t n,
+           __wasi_size_t *done),
+          (fd, v, n, done), NO_RESTART)
+WASI_WRAP(poll_oneoff,
+          (const __wasi_subscription_t *in, __wasi_event_t *out,
+           __wasi_size_t n, __wasi_size_t *done),
+          (in, out, n, done), HANDLED)
+__wasi_errno_t __wrap___wasi_fd_read(__wasi_fd_t fd, const __wasi_iovec_t *v,
+                                     size_t n, __wasi_size_t *done) {
+    return restart_fd_read(fd, v, n, done);
+}
+__wasi_errno_t __wrap___wasi_poll_oneoff(const __wasi_subscription_t *in,
+                                         __wasi_event_t *out, __wasi_size_t n,
+                                         __wasi_size_t *done) {
+    return restart_poll_oneoff(in, out, n, done);
+}
+__wasi_errno_t __wrap___wasi_fd_write(__wasi_fd_t fd, const __wasi_ciovec_t *v,
+                                      size_t n, __wasi_size_t *done) {
+    __wasi_errno_t e = restart_fd_write(fd, v, n, done);
+    if (e == __WASI_ERRNO_PIPE)
+        raise(SIGPIPE); /* stops the program if it has no handler */
+    return e;
+}
+int __wrap_chdir(const char *p) {
+    char *old = depth && !frames[depth - 1].cwd ? getcwd(NULL, 0) : NULL;
+    if (__real_chdir(p)) {
+        free(old);
+        return -1;
+    }
+    if (old)
+        frames[depth - 1].cwd = old;
+    char now[PATH_MAX];
+    if (getcwd(now, sizeof now))
+        wasi_ext_chdir(now);
+    return 0;
+}
+int fchdir(int fd) { return fail(ENOSYS); }
+
+/* wasi has no permission bits: show rwxr-xr-x */
+#define STAT_WRAP(name, params, args)                                          \
+    extern int __real_##name params;                                           \
+    int __wrap_##name params {                                                 \
+        int r = __real_##name args;                                            \
+        if (!r)                                                                \
+            st->st_mode |= 0755;                                               \
+        return r;                                                              \
+    }
+STAT_WRAP(stat, (const char *p, struct stat *st), (p, st))
+STAT_WRAP(lstat, (const char *p, struct stat *st), (p, st))
+STAT_WRAP(fstat, (int fd, struct stat *st), (fd, st))
+
+/* ---- terminal ---- */
+static int tty_check(int fd) {
+    return __wrap_isatty(fd) ? 0 : -1;
+} /* ioctl on a closed fd hangs the kernel */
+static int neg(int e) { return e ? fail(abs(e)) : 0; }
+int tcgetattr(int fd, struct termios *t) {
+    return tty_check(fd) ? -1 : neg(wasi_ext_tcgetattr(fd, t));
+}
+int tcsetattr(int fd, int a, const struct termios *t) {
+    return tty_check(fd) ? -1 : neg(wasi_ext_tcsetattr(fd, a, t));
+}
+int ioctl(int fd, int req, ...) {
+    va_list ap;
+    va_start(ap, req);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    if (req == TIOCSCTTY)
+        return tcsetpgrp(
+            fd, getpgrp()); /* the terminal is that of the parent already */
+    if ((unsigned)req == TIOCGWINSZ)
+        return tty_check(fd) ? -1 : neg(wasi_ext_ioctl(fd, TIOCGWINSZ, arg));
+    return fail(ENOTTY);
+}
+int tcflush(int fd, int q) { return 0; }
+int tcdrain(int fd) { return 0; }
+int tcflow(int fd, int action) { return 0; }
+speed_t cfgetospeed(const struct termios *t) { return B38400; }
+speed_t cfgetispeed(const struct termios *t) { return B38400; }
+int cfsetospeed(struct termios *t, speed_t s) { return 0; }
+int cfsetispeed(struct termios *t, speed_t s) { return 0; }
+void wasi_ext_cfmakeraw(struct termios *);
+void cfmakeraw(struct termios *t) { wasi_ext_cfmakeraw(t); }
+pid_t tcgetpgrp(int fd) {
+    int pgid;
+    if (tty_check(fd))
+        return -1;
+    return neg(wasi_ext_ioctl(fd, TIOCGPGRP_EXT, &pgid)) ? -1 : pgrp_out(pgid);
+}
+int tcsetpgrp(int fd, pid_t p) {
+    if (tty_check(fd))
+        return -1;
+    if (depth) {
+        frames[depth - 1].tty = fd;
+        return 0;
+    } /* done when the program starts */
+    return neg(set_foreground(fd, p));
+}
+int ttyname_r(int fd, char *b, size_t n) {
+    if (!__wrap_isatty(fd))
+        return ENOTTY;
+    snprintf(b, n, "/dev/ttyH0");
+    return 0;
+}
+char *ttyname(int fd) {
+    static char name[32];
+    int e = ttyname_r(fd, name, sizeof name);
+    if (e) {
+        errno = e;
+        return NULL;
+    }
+    return name;
+}
+
+/* ---- signals ----
+ * The kernel knows which signals have a handler or are ignored. It interrupts a
+ * blocking call if there is a signal with a handler, then interrupted() runs
+ * the handler. A program that computes finds its signals in
+ * __sanitizer_cov_trace_pc(). Masks of the kernel have bit n for signal n,
+ * sigset_t has bit n - 1. */
+#define SIGBIT(s) (1ULL << ((s) - 1))
+
+static unsigned handler_mask(int ignored) {
+    unsigned m = 0;
+    for (int s = 1; s < 32; s++)
+        if (handlers[s].sa_handler != SIG_DFL &&
+            (handlers[s].sa_handler == SIG_IGN) == ignored)
+            m |= 1u << s;
+    return m;
+}
+/* The kernel must keep blocked signals also, whatever their action is */
+static void send_actions(void) {
+    static unsigned known[2];
+    unsigned b = (unsigned)(blocked << 1) & ~(1u << SIGKILL | 1u << SIGSTOP);
+    unsigned m[2] = {handler_mask(0) | b, handler_mask(1) & ~b};
+    if (depth || (m[0] == known[0] && m[1] == known[1]))
+        return;
+    int old[2];
+    syscall_ints("signal_actions", old, sizeof old,
+                 "{\"caught\":%u,\"ignored\":%u}", m[0], m[1]);
+    known[0] = m[0];
+    known[1] = m[1];
+}
+static void
+signals_init(void) { /* get the signals that the parent told us to ignore */
+    static int done;
+    unsigned m[2] = {0};
+    if (done)
+        return;
+    done = 1;
+    syscall_ints("signal_actions", (int *)m, sizeof m, "{}");
+    for (int s = 1; s < 32; s++)
+        if (m[1] >> s & 1)
+            handlers[s].sa_handler = SIG_IGN;
+}
+static void default_action(int s) {
+    if (s == SIGCHLD || s == SIGWINCH || s == SIGURG || s == SIGCONT)
+        return;
+    if (s == SIGSTOP || s == SIGTSTP || s == SIGTTIN || s == SIGTTOU) {
+        if (!depth)
+            wasi_ext_kill(getpid(),
+                          s); /* returns when the process is continued */
+        return;
+    }
+    if (depth) {
+        add_child(++fake_pid, s);
+        leave(fake_pid);
+    }
+    wasi_ext_kill(getpid(), s);
+    __real__exit(128 + s); /* init: the kernel does not stop it */
+}
+static int run_handlers(void) {
+    int result = 0;
+    if (depth)
+        return 0; /* later, when the "child" is gone */
+    for (int s = 1; s < _NSIG; s++) {
+        if (!(pending & ~blocked & SIGBIT(s)))
+            continue;
+        pending &= ~SIGBIT(s);
+        struct sigaction a = handlers[s];
+        if (a.sa_handler == SIG_IGN)
+            continue;
+        if (a.sa_handler == SIG_DFL) {
+            default_action(s);
+            continue;
+        }
+        if (a.sa_flags & SA_RESETHAND)
+            signal(s, SIG_DFL);
+        sigset_t saved = blocked;
+        blocked |= a.sa_mask | (a.sa_flags & SA_NODEFER ? 0 : SIGBIT(s));
+        if (a.sa_flags & SA_SIGINFO) {
+            siginfo_t i = {.si_signo = s};
+            a.sa_sigaction(s, &i, NULL);
+        } else
+            a.sa_handler(s);
+        blocked = saved;
+        result |= a.sa_flags & SA_RESTART ? HANDLED : HANDLED | NO_RESTART;
+    }
+    return result;
+}
+static void take_signals(int wait) {
+    unsigned m = 0;
+    syscall_ints("take_signals", (int *)&m, sizeof m, "{\"wait\":%s}",
+                 wait ? "true" : "false");
+    pending |= m >> 1;
+}
+static int interrupted(void) {
+    take_signals(0);
+    return run_handlers();
+}
+
+/* The compiler calls this at the start of each function
+ * (-fsanitize-coverage=func,trace-pc). It is the only way to run a handler in a
+ * program that does no system calls. The kernel puts signals in shared memory,
+ * and sched_yield() reads it without a call to the kernel. It also waits there
+ * if the process is stopped. This file and wasi-libc do not have the calls, so
+ * a handler never interrupts them. */
+void __sanitizer_cov_trace_pc(void) {
+    static unsigned count;
+    if (++count & 1023 || depth)
+        return;
+    int e = __wasi_sched_yield();
+    if (e == __WASI_ERRNO_INTR || pending & ~blocked) {
+        e = errno;
+        interrupted();
+        errno = e;
+    }
+}
+
+int sigaction(int s, const struct sigaction *n, struct sigaction *o) {
+    if (s <= 0 || s >= _NSIG || (n && (s == SIGKILL || s == SIGSTOP)))
+        return fail(EINVAL);
+    signals_init();
+    if (o)
+        *o = handlers[s];
+    if (!n)
+        return 0;
+    handlers[s] = *n;
+    send_actions();
+    return 0;
+}
+void (*signal(int s, void (*h)(int)))(int) {
+    struct sigaction n = {.sa_handler = h, .sa_flags = SA_RESTART}, o;
+    return sigaction(s, &n, &o) ? SIG_ERR : o.sa_handler;
+}
+int raise(int s) {
+    if (s < 0 || s >= _NSIG)
+        return fail(EINVAL);
+    signals_init();
+    if (!s)
+        return 0;
+    if (depth) { /* handlers of the parent are not valid in the "child" */
+        if (handlers[s].sa_handler == SIG_DFL)
+            default_action(s);
+        return 0;
+    }
+    pending |= SIGBIT(s);
+    run_handlers();
+    return 0;
+}
+int kill(pid_t pid, int s) {
+    if (pid == getpid())
+        return raise(s);
+    int own = !pid;
+    if (!pid || pid == -INIT_PGRP) {
+        pid = -getpgrp();
+        if (pid == -INIT_PGRP || pid == -1)
+            return fail(ESRCH); /* group 0 or 1: no way to tell the kernel */
+    }
+    int r = neg(wasi_ext_kill(pid, s));
+    if (pid < 0)
+        interrupted(); /* this process can be in the group */
+    /* a shell that waits for the foreground: do not use all the CPU time if
+     * nobody stops it */
+    if (pid < 0 && !own && (s == SIGTTIN || s == SIGTTOU))
+        usleep(100000);
+    return r;
+}
+int sigemptyset(sigset_t *s) {
+    *s = 0;
+    return 0;
+}
+int sigfillset(sigset_t *s) {
+    *s = ~0ULL;
+    return 0;
+}
+int sigaddset(sigset_t *s, int n) {
+    *s |= 1ULL << (n - 1);
+    return 0;
+}
+int sigdelset(sigset_t *s, int n) {
+    *s &= ~(1ULL << (n - 1));
+    return 0;
+}
+int sigismember(const sigset_t *s, int n) { return *s >> (n - 1) & 1; }
+int sigisemptyset(const sigset_t *s) { return !*s; }
+int sigprocmask(int how, const sigset_t *n, sigset_t *o) {
+    if (o)
+        *o = blocked;
+    if (!n)
+        return 0;
+    if (how == SIG_BLOCK)
+        blocked |= *n;
+    else if (how == SIG_UNBLOCK)
+        blocked &= ~*n;
+    else if (how == SIG_SETMASK)
+        blocked = *n;
+    else
+        return fail(EINVAL);
+    signals_init();
+    send_actions();
+    run_handlers();
+    return 0;
+}
+int sigpending(sigset_t *s) {
+    take_signals(0);
+    *s = pending & blocked;
+    return 0;
+}
+int sigsuspend(const sigset_t *s) {
+    sigset_t saved = blocked;
+    blocked = *s;
+    while (!(run_handlers() & HANDLED))
+        take_signals(1);
+    blocked = saved;
+    run_handlers();
+    return fail(EINTR);
+}
+int pause(void) { return sigsuspend(&blocked); }
+int sigtimedwait(const sigset_t *set, siginfo_t *info,
+                 const struct timespec *t) {
+    struct timespec now, end;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (t)
+        end =
+            (struct timespec){now.tv_sec + t->tv_sec, now.tv_nsec + t->tv_nsec};
+    for (;;) {
+        take_signals(0);
+        for (int s = 1; s < _NSIG; s++)
+            if (pending & *set & SIGBIT(s)) {
+                pending &= ~SIGBIT(s);
+                if (info)
+                    *info = (siginfo_t){.si_signo = s};
+                return s;
+            }
+        if (run_handlers() & HANDLED)
+            return fail(EINTR);
+        if (!t) {
+            take_signals(1);
+            continue;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long long left = (end.tv_sec - now.tv_sec) * 1000000000LL +
+                         end.tv_nsec - now.tv_nsec;
+        if (left <= 0)
+            return fail(EAGAIN);
+        __wasi_subscription_t in = {
+            .u = {
+                .tag = __WASI_EVENTTYPE_CLOCK,
+                .u.clock = {.id = __WASI_CLOCKID_MONOTONIC, .timeout = left}}};
+        __wasi_event_t out;
+        __wasi_size_t n;
+        __real___wasi_poll_oneoff(&in, &out, 1,
+                                  &n); /* EINTR: look at the signals */
+    }
+}
+int sigwaitinfo(const sigset_t *set, siginfo_t *info) {
+    return sigtimedwait(set, info, NULL);
+}
+int sigwait(const sigset_t *set, int *s) {
+    *s = sigtimedwait(set, NULL, NULL);
+    return *s < 0 ? errno : 0;
+}
+int __libc_current_sigrtmin(void) { return 35; }
+int __libc_current_sigrtmax(void) { return _NSIG - 1; }
+char *strsignal(int s) {
+    static const char *const n[] = {0,
+                                    "Hangup",
+                                    "Interrupt",
+                                    "Quit",
+                                    "Illegal instruction",
+                                    "Trap",
+                                    "Aborted",
+                                    "Bus error",
+                                    "Floating point exception",
+                                    "Killed",
+                                    "User signal 1",
+                                    "Segmentation fault",
+                                    "User signal 2",
+                                    "Broken pipe",
+                                    "Alarm clock",
+                                    "Terminated",
+                                    "Stack fault",
+                                    "Child exited",
+                                    "Continued",
+                                    "Stopped (signal)",
+                                    "Stopped",
+                                    "Stopped (tty input)",
+                                    "Stopped (tty output)"};
+    return (char *)(s > 0 && s < 23 ? n[s] : "Unknown signal");
+}
+/* times in milliseconds, value < 0: only read */
+static void set_timer(double value, double interval, unsigned old[2]) {
+    old[0] = old[1] = 0;
+    if (depth)
+        return; /* it would be the timer of the parent */
+    if (value < 0)
+        syscall_ints("set_timer", (int *)old, 8, "{}");
+    else
+        syscall_ints("set_timer", (int *)old, 8,
+                     "{\"value\":%.0f,\"interval\":%.0f}", value, interval);
+}
+unsigned alarm(unsigned s) {
+    unsigned old[2];
+    set_timer(s * 1e3, 0, old);
+    return old[0] / 1000 +
+           (old[0] % 1000 >= 500 || (old[0] && old[0] < 1000)); /* as Linux */
+}
+static double to_ms(struct timeval t) {
+    return t.tv_sec * 1e3 + (t.tv_usec + 999) / 1000;
+}
+static struct timeval from_ms(unsigned ms) {
+    return (struct timeval){ms / 1000, ms % 1000 * 1000};
+}
+int setitimer(int which, const struct itimerval *n, struct itimerval *o) {
+    unsigned old[2];
+    if (which != ITIMER_REAL)
+        return fail(EINVAL);
+    set_timer(n ? to_ms(n->it_value) : -1, n ? to_ms(n->it_interval) : 0, old);
+    if (o)
+        *o = (struct itimerval){from_ms(old[1]), from_ms(old[0])};
+    return 0;
+}
+int getitimer(int which, struct itimerval *o) {
+    return setitimer(which, NULL, o);
+}
+
+/* ---- identity ---- */
+pid_t getpid(void) {
+    if (my_pid < 0)
+        my_pid = wasi_ext_getpid();
+    return my_pid;
+}
+static int proc_scan(const char *path, const char *fmt, ...) {
+    char buf[1024], *p = buf;
+    int fd = __real_open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    __real_close(fd);
+    buf[n > 0 ? n : 0] = 0;
+    if (fmt[0] == ')') {
+        p = strrchr(buf, ')');
+        if (!p)
+            return -1;
+        p++;
+        fmt++;
+    } /* the name can have spaces */
+    va_list ap;
+    va_start(ap, fmt);
+    n = vsscanf(p, fmt, ap);
+    va_end(ap);
+    return n;
+}
+pid_t getppid(void) {
+    int p = 0;
+    if (depth)
+        return getpid();
+    proc_scan("/proc/self/stat", ") %*c %d", &p);
+    return p;
+}
+pid_t getpgid(pid_t p) {
+    int g, e = syscall_ints("getpgid", &g, sizeof g, "{\"pid\":%d}", p);
+    return e ? fail(e) : pgrp_out(g);
+}
+pid_t getpgrp(void) { return getpgid(0); }
+int setpgid(pid_t p, pid_t g) {
+    if (depth && !p) { /* getpid() in the "child" is the parent: it means the
+                          child's own group */
+        frames[depth - 1].pgid = g == getpid() ? 0 : g;
+        return 0;
+    }
+    int e = setpgid_kernel(p, g);
+    return e ? fail(e) : 0;
+}
+pid_t setpgrp(void) { return setpgid(0, 0); }
+pid_t setsid(void) {
+    if (depth) {
+        frames[depth - 1].session = 1;
+        frames[depth - 1].pgid = 0;
+        return getpid();
+    }
+    int e = syscall_ints("setsid", NULL, 0, "{}");
+    return e ? fail(e) : getpid();
+}
+pid_t getsid(pid_t p) {
+    char path[32];
+    int s;
+    snprintf(path, sizeof path, "/proc/%d/stat", p ? p : getpid());
+    return proc_scan(path, ") %*c %*d %*d %d", &s) == 1 ? s : fail(ESRCH);
+}
+uid_t getuid(void) { return 0; }
+uid_t geteuid(void) { return 0; }
+gid_t getgid(void) { return 0; }
+gid_t getegid(void) { return 0; }
+int setuid(uid_t u) { return 0; }
+int setgid(gid_t g) { return 0; }
+int seteuid(uid_t u) { return 0; }
+int setegid(gid_t g) { return 0; }
+int getgroups(int n, gid_t *g) {
+    if (n)
+        g[0] = 0;
+    return 1;
+}
+int setgroups(size_t n, const gid_t *g) { return 0; }
+int initgroups(const char *u, gid_t g) { return 0; }
+int getgrouplist(const char *u, gid_t g, gid_t *l, int *n) {
+    if (*n < 1) {
+        *n = 1;
+        return -1;
+    }
+    l[0] = g;
+    return *n = 1;
+}
+struct passwd *getpwuid(uid_t u) {
+    static struct passwd p;
+    if (u)
+        return NULL;
+    p = (struct passwd){getenv("USER"), "",           0, 0, "",
+                        getenv("HOME"), "/usr/bin/sh"};
+    if (!p.pw_name)
+        p.pw_name = "root";
+    if (!p.pw_dir)
+        p.pw_dir = "/";
+    return &p;
+}
+struct passwd *getpwnam(const char *n) {
+    struct passwd *p = getpwuid(0);
+    return strcmp(p->pw_name, n) ? NULL : p;
+}
+struct group *getgrgid(gid_t g) {
+    static struct group r = {"root", "", 0, NULL};
+    return g ? NULL : &r;
+}
+struct group *getgrnam(const char *n) {
+    return strcmp(n, "root") ? NULL : getgrgid(0);
+}
+/* The only user and the only group */
+static int next_user, next_group;
+void setpwent(void) { next_user = 0; }
+void endpwent(void) { next_user = 0; }
+struct passwd *getpwent(void) { return next_user++ ? NULL : getpwuid(0); }
+void setgrent(void) { next_group = 0; }
+void endgrent(void) { next_group = 0; }
+struct group *getgrent(void) { return next_group++ ? NULL : getgrgid(0); }
+
+/* ---- files ---- */
+static mode_t mask = 022;
+mode_t umask(mode_t m) {
+    mode_t o = mask;
+    mask = m & 0777;
+    return o;
+}
+int __wrap_chmod(const char *p, mode_t m) {
+    struct stat s;
+    return stat(p, &s);
+}
+int __wrap_fchmod(int fd, mode_t m) { return 0; }
+int chown(const char *p, uid_t u, gid_t g) { return 0; }
+int lchown(const char *p, uid_t u, gid_t g) { return 0; }
+int fchown(int fd, uid_t u, gid_t g) { return 0; }
+int mknod(const char *p, mode_t m, dev_t d) {
+    return neg(wasi_ext_mknod(p, S_ISFIFO(m) ? -1 : (int)d));
+}
+int mkfifo(const char *p, mode_t m) { return mknod(p, S_IFIFO, 0); }
+/* the kernel needs an absolute path */
+static int absolute(const char *p, char out[PATH_MAX]) {
+    if (*p == '/')
+        *out = 0;
+    else if (!getcwd(out, PATH_MAX - 1))
+        return -1;
+    else
+        strcat(out, "/");
+    if (strlen(out) + strlen(p) >= PATH_MAX)
+        return fail(ENAMETOOLONG);
+    strcat(out, p);
+    return 0;
+}
+#define BLOCK_SIZE 4096
+int __wrap_statvfs(const char *p, struct statvfs *s) {
+    char path[PATH_MAX];
+    uint64_t size[2]; /* total, free */
+    if (absolute(p, path))
+        return -1;
+    JsonNode *root = json_mkobject();
+    json_append_member(root, "path", json_mkstring(path));
+    char *request = json_stringify(0, root, " ");
+    json_delete(root);
+    int e = __syscall("statfs", request, (uint8_t *)size, sizeof size);
+    free(request);
+    if (e)
+        return fail(e);
+    memset(s, 0, sizeof *s);
+    s->f_bsize = s->f_frsize = BLOCK_SIZE;
+    s->f_bfree = s->f_bavail = size[1] / BLOCK_SIZE;
+    s->f_blocks =
+        s->f_bfree + (size[0] - size[1] + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    s->f_namemax = NAME_MAX;
+    return 0;
+}
+int statfs(const char *p, struct statfs *s) {
+    struct statvfs v;
+    if (__wrap_statvfs(p, &v))
+        return -1;
+    *s = (struct statfs){.f_bsize = v.f_bsize,
+                         .f_frsize = v.f_frsize,
+                         .f_blocks = v.f_blocks,
+                         .f_bfree = v.f_bfree,
+                         .f_bavail = v.f_bavail,
+                         .f_namelen = v.f_namemax};
+    return 0;
+}
+/* ---- mounts ---- */
+int mount(const char *source, const char *target, const char *type,
+          unsigned long flags, const void *data) {
+    char s[PATH_MAX] = "", t[PATH_MAX];
+    /* a name without "/" is not a device: "none", "vfs" */
+    if ((source && strchr(source, '/') && absolute(source, s)) ||
+        absolute(target, t))
+        return -1;
+    return neg(wasi_ext_mount(-1, s, -1, t, type ? type : "", flags,
+                              data ? data : ""));
+}
+int umount2(const char *target, int flags) {
+    char t[PATH_MAX];
+    return absolute(target, t) ? -1 : neg(wasi_ext_umount(t));
+}
+int umount(const char *target) { return umount2(target, 0); }
+FILE *setmntent(const char *path, const char *mode) {
+    return fopen(path, mode);
+}
+int endmntent(FILE *f) {
+    if (f)
+        fclose(f);
+    return 1;
+}
+static char *mount_field(char **p) { /* spaces are written as \040 */
+    char *start = *p + strspn(*p, " \t"), *in = start, *out = start;
+    for (; *in && !strchr(" \t\n", *in); in++)
+        if (*in == '\\' && in[1] >= '0' && in[1] <= '3' && in[2] && in[3]) {
+            *out++ = (in[1] - '0') << 6 | (in[2] - '0') << 3 | (in[3] - '0');
+            in += 3;
+        } else
+            *out++ = *in;
+    *p = *in ? in + 1 : in;
+    *out = 0;
+    return start;
+}
+struct mntent *getmntent_r(FILE *f, struct mntent *m, char *buf, int size) {
+    char *p;
+    do {
+        if (!fgets(buf, size, f))
+            return NULL;
+        p = buf + strspn(buf, " \t");
+    } while (*p == '#' || *p == '\n');
+    m->mnt_fsname = mount_field(&p);
+    m->mnt_dir = mount_field(&p);
+    m->mnt_type = mount_field(&p);
+    m->mnt_opts = mount_field(&p);
+    m->mnt_freq = m->mnt_passno = 0;
+    sscanf(p, "%d %d", &m->mnt_freq, &m->mnt_passno);
+    return m;
+}
+struct mntent *getmntent(FILE *f) {
+    static struct mntent m;
+    static char buf[PATH_MAX + 256];
+    return getmntent_r(f, &m, buf, sizeof buf);
+}
+int addmntent(FILE *f, const struct mntent *m) {
+    return 1;
+} /* the kernel has the list */
+char *hasmntopt(const struct mntent *m, const char *opt) {
+    return strstr(m->mnt_opts, opt);
+}
+void sync(void) {}
+static int tmpname(char *t) {
+    size_t l = strlen(t);
+    unsigned r;
+    if (l < 6 || strcmp(t + l - 6, "XXXXXX"))
+        return fail(EINVAL);
+    getentropy(&r, sizeof r);
+    for (int i = 1; i <= 6; i++, r /= 36)
+        t[l - i] = "0123456789abcdefghijklmnopqrstuvwxyz"[r % 36];
+    return 0;
+}
+int mkstemp(char *t) {
+    return tmpname(t) ? -1 : __wrap_open(t, O_RDWR | O_CREAT | O_EXCL);
+}
+char *mkdtemp(char *t) { return tmpname(t) || mkdir(t, 0700) ? NULL : t; }
+char *mktemp(char *t) {
+    tmpname(t);
+    return t;
+}
+
+/* ---- limits, time ---- */
+extern long __real_sysconf(int);
+static int count_processors(void) {
+    char line[64];
+    int n = 0;
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (!f)
+        return 1;
+    while (fgets(line, sizeof line, f))
+        n += !strncmp(line, "processor", 9);
+    fclose(f);
+    return n ? n : 1;
+}
+long __wrap_sysconf(int name) {
+    if (name == _SC_CLK_TCK)
+        return 1000; /* unit of times in /proc */
+    if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF)
+        return count_processors();
+    return __real_sysconf(name);
+}
+int sysinfo(struct sysinfo *s) {
+    double up = 0, load[3] = {0};
+    unsigned long total = 0, available = 0;
+    int procs = 0;
+    memset(s, 0, sizeof *s);
+    proc_scan("/proc/uptime", "%lf", &up);
+    proc_scan("/proc/loadavg", "%lf %lf %lf %*d/%d", &load[0], &load[1],
+              &load[2], &procs);
+    proc_scan("/proc/meminfo", "MemTotal: %lu kB MemFree: %lu", &total,
+              &available); /* only in Chromium */
+    s->uptime = up;
+    for (int i = 0; i < 3; i++)
+        s->loads[i] = load[i] * (1 << SI_LOAD_SHIFT);
+    s->totalram = total;
+    s->freeram = available;
+    s->mem_unit = 1024;
+    s->procs = procs;
+    return 0;
+}
+int getrlimit(int r, struct rlimit *l) {
+    l->rlim_cur = l->rlim_max = r == RLIMIT_NOFILE ? MAX_FD : RLIM_INFINITY;
+    return 0;
+}
+int setrlimit(int r, const struct rlimit *l) { return 0; }
+int settimeofday(const struct timeval *t, const void *z) { return fail(EPERM); }
+int sched_getaffinity(pid_t p, size_t n, void *m) {
+    memset(m, 0, n);
+    for (int i = count_processors(); i--;)
+        if (i / 8 < n)
+            ((char *)m)[i / 8] |= 1 << i % 8;
+    return 0;
+}
+/* Restart: load the page again. Halt and power off: end init, all processes
+ * stop with it. */
+int reboot(int command) {
+    if (command == RB_AUTOBOOT) {
+        int fd = __real_open("/proc/sys/reset", O_WRONLY);
+        if (fd < 0)
+            return -1;
+        write(fd, "1", 1);
+        for (;;)
+            usleep(1000000);
+    }
+    if (command != (int)RB_HALT_SYSTEM && command != (int)RB_POWER_OFF)
+        return fail(EINVAL);
+    if (getpid() > 1)
+        return neg(wasi_ext_kill(1, SIGKILL));
+    return 0; /* init exits after this call */
+}
+
+/* ---- network: none ---- */
+int getaddrinfo(const char *host, const char *service,
+                const struct addrinfo *hints, struct addrinfo **out) {
+    return EAI_FAIL;
+}
+void freeaddrinfo(struct addrinfo *a) {}
+int getnameinfo(const struct sockaddr *a, socklen_t n, char *host, socklen_t hn,
+                char *service, socklen_t sn, int flags) {
+    return EAI_FAIL;
+}
+
+/* ---- shell commands ---- */
+static struct {
+    FILE *f;
+    int pid;
+} popened[8];
+FILE *popen(const char *cmd, const char *mode) {
+    int w = mode[0] == 'w'; /* the end of the pipe for the caller */
+    int p[2], i = 0;
+    while (i < 8 && popened[i].f)
+        i++;
+    if (i == 8 || pipe(p))
+        return NULL;
+    fflush(NULL);
+    pid_t pid = vfork();
+    if (!pid) {
+        dup2(p[!w], !w);
+        __wrap_close(p[0]);
+        __wrap_close(p[1]);
+        execlp("sh", "sh", "-c", cmd, (char *)NULL);
+        __wrap__exit(127);
+    }
+    __wrap_close(p[!w]);
+    set_cloexec(p[w], 1);
+    popened[i].pid = pid;
+    return popened[i].f = fdopen(p[w], w ? "w" : "r");
+}
+int pclose(FILE *f) {
+    for (int i = 0; i < 8; i++)
+        if (popened[i].f == f) {
+            int s = -1;
+            popened[i].f = NULL;
+            fclose(f);
+            waitpid(popened[i].pid, &s, 0);
+            return s;
+        }
+    return fail(ECHILD);
+}
+int system(const char *cmd) {
+    int s = -1;
+    if (!cmd)
+        return 1;
+    fflush(NULL);
+    pid_t pid = vfork();
+    if (!pid) {
+        execlp("sh", "sh", "-c", cmd, (char *)NULL);
+        __wrap__exit(127);
+    }
+    waitpid(pid, &s, 0);
+    return s;
+}

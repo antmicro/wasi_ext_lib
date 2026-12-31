@@ -62,3 +62,8 @@ In order to build the C library, run:
 
 This command produces `libwasi_ext_lib.a` file in `c_lib/bin` directory.
 It is a static library, you can link it by appending `-L<path_to_wasi_ext_lib>/c_lib/bin -lwasi_ext_lib` to the `clang` command.
+
+### POSIX library
+
+The optional `wasi_posix` library provides POSIX functions that `wasi-libc` does not have.
+See [its description](c_lib/wasi_posix/README.md).

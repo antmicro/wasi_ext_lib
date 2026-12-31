@@ -24,6 +24,24 @@ c_sup: wasi_c_sup.o wasi-sdk-path
 wasi_c_sup.o: $(bin_dir) wasi_ext_lib.o wasi-sdk-path
 	$(cc) $(CFLAGS) -D_WASI_EMULATED_SIGNAL -Wno-macro-redefined -I . -I $(third_party_dir) -I $(third_party_dir)/wasi_c_sup/include -O -c $(third_party_dir)/wasi_c_sup/wasi_c_sup.c -o $(bin_dir)/wasi_c_sup.o
 
+# A directory with the library, its headers and the configuration file of clang
+wasi_posix_out := $(bin_dir)/wasi_posix
+
+wasi_posix: wasi_ext_lib
+	rm -rf $(wasi_posix_out)
+	mkdir -p $(wasi_posix_out)/lib
+	cp -r wasi_posix/include wasi_posix/wasi_posix.cfg $(wasi_posix_out)/
+	mkdir -p $(wasi_posix_out)/include/third_party
+	cp wasi_ext_lib.h $(wasi_posix_out)/include/
+	cp -r $(third_party_dir)/termios $(third_party_dir)/json $(wasi_posix_out)/include/third_party/
+	$(cc) --target=wasm32-wasip1 --config=$(wasi_posix_out)/wasi_posix.cfg $(CFLAGS) \
+		-fno-sanitize-coverage=func,trace-pc -Wno-macro-redefined -Wno-unused-result -Os \
+		-c wasi_posix/wasi_posix.c -o $(bin_dir)/wasi_posix.o
+	$(ar) rcs $(wasi_posix_out)/lib/libwasi_posix.a $(bin_dir)/wasi_posix.o
+	cp $(bin_dir)/libwasi_ext_lib.a $(wasi_posix_out)/lib/
+
+.PHONY: wasi_posix
+
 clean: $(bin_dir)
 	rm -rf $(bin_dir)
 
