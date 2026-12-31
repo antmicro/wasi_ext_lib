@@ -636,17 +636,23 @@ int __wrap_chdir(const char *p) {
 }
 int fchdir(int fd) { return fail(ENOSYS); }
 
-/* wasi has no permission bits: show rwxr-xr-x */
-#define STAT_WRAP(name, params, args)                                          \
-    extern int __real_##name params;                                           \
-    int __wrap_##name params {                                                 \
-        int r = __real_##name args;                                            \
+/* wasi has no permission bits: show rwxr-xr-x. It also has no type for named
+ * pipes, the kernel describes them as unknown files. */
+static void set_mode(struct stat *st) {
+    if ((st->st_mode & S_IFMT) == 0)
+        st->st_mode |= S_IFIFO;
+    st->st_mode |= 0755;
+}
+#define STAT_WRAP(name)                                                        \
+    extern int __real_##name(const char *, struct stat *);                     \
+    int __wrap_##name(const char *path, struct stat *st) {                     \
+        int r = __real_##name(path, st);                                       \
         if (!r)                                                                \
-            st->st_mode |= 0755;                                               \
+            set_mode(st);                                                      \
         return r;                                                              \
     }
-STAT_WRAP(stat, (const char *p, struct stat *st), (p, st))
-STAT_WRAP(lstat, (const char *p, struct stat *st), (p, st))
+STAT_WRAP(stat)
+STAT_WRAP(lstat)
 extern int __real_fstat(int fd, struct stat *st);
 int __wrap_fstat(int fd, struct stat *st) {
     __wasi_fdstat_t f;
@@ -655,8 +661,8 @@ int __wrap_fstat(int fd, struct stat *st) {
     /* the kernel describes pipes as regular files here, but not in fdstat */
     if (S_ISREG(st->st_mode) && __wasi_fd_fdstat_get(fd, &f) == 0 &&
         f.fs_filetype == __WASI_FILETYPE_CHARACTER_DEVICE)
-        st->st_mode = (st->st_mode & ~S_IFMT) | S_IFIFO;
-    st->st_mode |= 0755;
+        st->st_mode &= ~S_IFMT;
+    set_mode(st);
     return 0;
 }
 
@@ -1180,10 +1186,6 @@ int __wrap_fchmod(int fd, mode_t m) { return 0; }
 int chown(const char *p, uid_t u, gid_t g) { return 0; }
 int lchown(const char *p, uid_t u, gid_t g) { return 0; }
 int fchown(int fd, uid_t u, gid_t g) { return 0; }
-int mknod(const char *p, mode_t m, dev_t d) {
-    return neg(wasi_ext_mknod(p, S_ISFIFO(m) ? -1 : (int)d));
-}
-int mkfifo(const char *p, mode_t m) { return mknod(p, S_IFIFO, 0); }
 /* the kernel needs an absolute path */
 static int absolute(const char *p, char out[PATH_MAX]) {
     if (*p == '/')
@@ -1197,6 +1199,13 @@ static int absolute(const char *p, char out[PATH_MAX]) {
     strcat(out, p);
     return 0;
 }
+int mknod(const char *p, mode_t m, dev_t d) {
+    char path[PATH_MAX];
+    if (absolute(p, path))
+        return -1;
+    return neg(wasi_ext_mknod(path, S_ISFIFO(m) ? -1 : (int)d));
+}
+int mkfifo(const char *p, mode_t m) { return mknod(p, S_IFIFO, 0); }
 #define BLOCK_SIZE 4096
 int __wrap_statvfs(const char *p, struct statvfs *s) {
     char path[PATH_MAX];
