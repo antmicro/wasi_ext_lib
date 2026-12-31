@@ -1374,6 +1374,43 @@ int getrlimit(int r, struct rlimit *l) {
     return 0;
 }
 int setrlimit(int r, const struct rlimit *l) { return 0; }
+int getpriority(int which, unsigned who) { return 0; }
+int setpriority(int which, unsigned who, int priority) {
+    return priority ? fail(EPERM) : 0;
+}
+/* There are no threads. */
+void flockfile(FILE *f) {}
+int ftrylockfile(FILE *f) { return 0; }
+void funlockfile(FILE *f) {}
+
+char *getlogin(void) {
+    struct passwd *p = getpwuid(getuid());
+    return p ? p->pw_name : 0;
+}
+/* The terminal of the process, or the standard input if there is none */
+char *getpass(const char *prompt) {
+    static char password[128];
+    struct termios saved, quiet;
+    int tty = open("/dev/tty", O_RDWR | O_CLOEXEC);
+    int in = tty < 0 ? 0 : tty, out = tty < 0 ? 2 : tty;
+    int terminal = !tcgetattr(in, &saved);
+    if (terminal) {
+        quiet = saved;
+        quiet.c_lflag = (quiet.c_lflag & ~ECHO) | ICANON | ISIG;
+        tcsetattr(in, TCSAFLUSH, &quiet);
+    }
+    write(out, prompt, strlen(prompt));
+    ssize_t n = read(in, password, sizeof password - 1);
+    if (terminal) {
+        write(out, "\n", 1);
+        tcsetattr(in, TCSAFLUSH, &saved);
+    }
+    if (tty >= 0)
+        close(tty);
+    password[n < 0 ? 0 : n] = 0;
+    password[strcspn(password, "\r\n")] = 0;
+    return n < 0 ? 0 : password;
+}
 int settimeofday(const struct timeval *t, const void *z) { return fail(EPERM); }
 int clock_settime(clockid_t clock, const struct timespec *t) {
     return fail(EPERM);
@@ -1404,6 +1441,33 @@ int reboot(int command) {
 }
 
 /* ---- network: none ---- */
+int h_errno;
+int socket(int domain, int type, int protocol) { return fail(EAFNOSUPPORT); }
+int connect(int fd, const struct sockaddr *a, socklen_t n) {
+    return fail(ENOTSOCK);
+}
+int bind(int fd, const struct sockaddr *a, socklen_t n) {
+    return fail(ENOTSOCK);
+}
+int listen(int fd, int backlog) { return fail(ENOTSOCK); }
+int setsockopt(int fd, int level, int name, const void *v, socklen_t n) {
+    return fail(ENOTSOCK);
+}
+int getsockname(int fd, struct sockaddr *a, socklen_t *n) {
+    return fail(ENOTSOCK);
+}
+int getpeername(int fd, struct sockaddr *a, socklen_t *n) {
+    return fail(ENOTSOCK);
+}
+const char *hstrerror(int e) { return "No network"; }
+const char *gai_strerror(int e) { return "No network"; }
+struct hostent *gethostbyname(const char *name) {
+    h_errno = NO_RECOVERY;
+    return 0;
+}
+struct servent *getservbyname(const char *name, const char *protocol) {
+    return 0;
+}
 int getaddrinfo(const char *host, const char *service,
                 const struct addrinfo *hints, struct addrinfo **out) {
     return EAI_FAIL;

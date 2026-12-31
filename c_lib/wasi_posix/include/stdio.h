@@ -8,4 +8,10 @@
 #include_next <stdio.h>
 FILE *popen(const char *, const char *);
 int pclose(FILE *);
+void flockfile(FILE *);
+int ftrylockfile(FILE *);
+void funlockfile(FILE *);
+#ifndef P_tmpdir
+#define P_tmpdir "/tmp"
+#endif
 #endif
