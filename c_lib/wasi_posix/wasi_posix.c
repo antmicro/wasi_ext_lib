@@ -19,10 +19,12 @@
 #include <netdb.h>
 #include <net/if.h>
 #include <poll.h>
+#include <pty.h>
 #include <pwd.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,10 +37,13 @@
 #include <sys/statvfs.h>
 #include <sys/sysinfo.h>
 #include <sys/time.h>
+#include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <utmp.h>
 #include <wasi/api.h>
 #include <wasi_ext_lib.h>
 
@@ -500,6 +505,8 @@ int __wrap_open(const char *path, int flags, ...) {
     return new_fd(fd);
 }
 int __wrap_close(int fd) {
+    if (fd == ROOT_FD) /* programs close all descriptors before exec() */
+        return fail(EBADF);
     save_fd(fd);
     return __real_close(fd);
 }
@@ -682,11 +689,39 @@ int ioctl(int fd, int req, ...) {
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    if (req == TIOCSCTTY)
-        return tcsetpgrp(
-            fd, getpgrp()); /* the terminal is that of the parent already */
-    if ((unsigned)req == TIOCGWINSZ)
-        return tty_check(fd) ? -1 : neg(wasi_ext_ioctl(fd, TIOCGWINSZ, arg));
+    int none = 0;
+    if (!fd_open(fd))
+        return fail(EBADF);
+    switch ((unsigned)req) {
+    case TIOCSCTTY:
+        if (depth) /* done when the program starts */
+            return tcsetpgrp(fd, getpgrp());
+        if (neg(wasi_ext_ioctl(fd, _IOW(0x54, 0x0e, 4), &none))) {
+            if (errno != ENOTSUP)
+                return -1;
+            return tcsetpgrp(fd, getpgrp()); /* an old kernel */
+        }
+        return 0;
+    case TIOCNOTTY:
+        return neg(wasi_ext_ioctl(fd, _IOW(0x54, 0x22, 4), &none));
+    case FIONREAD:
+        return neg(wasi_ext_ioctl(fd, _IOR(0x54, 0x1b, 4), arg));
+    case FIONBIO: {
+        int flags = fcntl(fd, F_GETFL);
+        flags = *(int *)arg ? flags | O_NONBLOCK : flags & ~O_NONBLOCK;
+        return fcntl(fd, F_SETFL, flags);
+    }
+    case TIOCGPGRP:
+        *(int *)arg = tcgetpgrp(fd);
+        return *(int *)arg < 0 ? -1 : 0;
+    case TIOCSPGRP:
+        return tcsetpgrp(fd, *(int *)arg);
+    case TIOCGWINSZ:
+    case TIOCSWINSZ:
+    case TIOCGPTN:
+    case TIOCSPTLCK:
+        return tty_check(fd) ? -1 : neg(wasi_ext_ioctl(fd, req, arg));
+    }
     return fail(ENOTTY);
 }
 int tcflush(int fd, int q) { return 0; }
@@ -714,9 +749,16 @@ int tcsetpgrp(int fd, pid_t p) {
     return neg(set_foreground(fd, p));
 }
 int ttyname_r(int fd, char *b, size_t n) {
+    char path[32];
     if (!__wrap_isatty(fd))
         return ENOTTY;
-    snprintf(b, n, "/dev/ttyH0");
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    ssize_t r = readlink(path, b, n);
+    if (r <= 0) /* a kernel that does not know the name */
+        r = snprintf(b, n, "/dev/ttyH0");
+    if (r >= n)
+        return ERANGE;
+    b[r] = 0;
     return 0;
 }
 char *ttyname(int fd) {
@@ -727,6 +769,64 @@ char *ttyname(int fd) {
         return NULL;
     }
     return name;
+}
+
+/* ---- pseudo-terminals ---- */
+int posix_openpt(int flags) { return open("/dev/ptmx", flags); }
+int getpt(void) { return posix_openpt(O_RDWR | O_NOCTTY); }
+int grantpt(int fd) { return 0; }
+int unlockpt(int fd) { return 0; }
+int ptsname_r(int fd, char *b, size_t n) {
+    int number;
+    if (ioctl(fd, TIOCGPTN, &number))
+        return errno;
+    return snprintf(b, n, "/dev/pts/%d", number) < n ? 0 : ERANGE;
+}
+char *ptsname(int fd) {
+    static char name[32];
+    int e = ptsname_r(fd, name, sizeof name);
+    if (e) {
+        errno = e;
+        return NULL;
+    }
+    return name;
+}
+int openpty(int *master, int *slave, char *name, const struct termios *t,
+            const struct winsize *w) {
+    char path[32];
+    int m = getpt(), sl;
+    if (m < 0)
+        return -1;
+    if (ptsname_r(m, path, sizeof path) ||
+        (sl = open(path, O_RDWR | O_NOCTTY)) < 0) {
+        close(m);
+        return -1;
+    }
+    if (t)
+        tcsetattr(sl, TCSANOW, t);
+    if (w)
+        ioctl(sl, TIOCSWINSZ, w);
+    if (name)
+        strcpy(name, path);
+    *master = m;
+    *slave = sl;
+    return 0;
+}
+int login_tty(int fd) {
+    setsid();
+    if (ioctl(fd, TIOCSCTTY, NULL))
+        return -1;
+    for (int i = 0; i < 3; i++)
+        if (i != fd)
+            dup2(fd, i);
+    if (fd > 2)
+        close(fd);
+    return 0;
+}
+/* The child can not return from here, see wasi_posix_fork() */
+pid_t forkpty(int *master, char *name, const struct termios *t,
+              const struct winsize *w) {
+    return fail(ENOSYS);
 }
 
 /* ---- signals ----
@@ -892,6 +992,9 @@ int kill(pid_t pid, int s) {
     if (pid < 0 && !own && (s == SIGTTIN || s == SIGTTOU))
         usleep(100000);
     return r;
+}
+int killpg(pid_t pgrp, int sig) {
+    return pgrp < 0 ? fail(EINVAL) : kill(-pgrp, sig);
 }
 int sigemptyset(sigset_t *s) {
     *s = 0;
@@ -1348,6 +1451,8 @@ long __wrap_sysconf(int name) {
         return 1000; /* unit of times in /proc */
     if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF)
         return count_processors();
+    if (name == _SC_OPEN_MAX)
+        return MAX_FD;
     return __real_sysconf(name);
 }
 int sysinfo(struct sysinfo *s) {
@@ -1411,6 +1516,7 @@ char *getpass(const char *prompt) {
     password[strcspn(password, "\r\n")] = 0;
     return n < 0 ? 0 : password;
 }
+void tzset(void) {} /* only UTC */
 int settimeofday(const struct timeval *t, const void *z) { return fail(EPERM); }
 int clock_settime(clockid_t clock, const struct timespec *t) {
     return fail(EPERM);
@@ -1440,25 +1546,208 @@ int reboot(int command) {
     return 0; /* init exits after this call */
 }
 
-/* ---- network: none ---- */
-int h_errno;
-int socket(int domain, int type, int protocol) { return fail(EAFNOSUPPORT); }
-int connect(int fd, const struct sockaddr *a, socklen_t n) {
-    return fail(ENOTSOCK);
+/* ---- sockets: only AF_UNIX and SOCK_STREAM, there is no network ---- */
+static int socket_call(const char *op, int fd, const char *member, int *out,
+                       size_t size) {
+    char args[2 * PATH_MAX];
+    snprintf(args, sizeof args, "{\"op\":\"%s\",\"fd\":%d%s}", op, fd, member);
+    return __syscall("socket", args, (uint8_t *)out, size);
+}
+static int socket_type(int domain, int type) {
+    if (domain != AF_UNIX)
+        return EAFNOSUPPORT;
+    return (type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) == SOCK_STREAM
+               ? 0
+               : EPROTONOSUPPORT;
+}
+static int new_socket(int fd, int type) {
+    if (type & SOCK_CLOEXEC)
+        set_cloexec(fd, 1);
+    if (type & SOCK_NONBLOCK)
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+    return new_fd(fd);
+}
+int socket(int domain, int type, int protocol) {
+    int fd, e = socket_type(domain, type);
+    if (e || (e = socket_call("socket", -1, "", &fd, sizeof fd)))
+        return fail(e);
+    return new_socket(fd, type);
+}
+int socketpair(int domain, int type, int protocol, int fds[2]) {
+    int e = socket_type(domain, type);
+    if (e || (e = socket_call("pair", -1, "", fds, 2 * sizeof *fds)))
+        return fail(e);
+    new_socket(fds[0], type);
+    new_socket(fds[1], type);
+    return 0;
+}
+static int named_socket_call(const char *op, int fd, const struct sockaddr *a,
+                             socklen_t n) {
+    char name[sizeof((struct sockaddr_un *)0)->sun_path + 1] = "";
+    char path[PATH_MAX], *member = NULL;
+    size_t size;
+    if (a->sa_family != AF_UNIX)
+        return fail(EAFNOSUPPORT);
+    size_t offset = offsetof(struct sockaddr_un, sun_path);
+    if (n > offset)
+        memcpy(name, (const char *)a + offset,
+               n - offset < sizeof name ? n - offset : sizeof name - 1);
+    if (!*name)
+        return fail(EINVAL);
+    if (absolute(name, path))
+        return -1;
+    FILE *m = open_memstream(&member, &size);
+    if (!m)
+        return fail(ENOMEM);
+    put_member(m, "path", path);
+    fclose(m);
+    int e = socket_call(op, fd, member, NULL, 0);
+    free(member);
+    return e ? fail(e) : 0;
 }
 int bind(int fd, const struct sockaddr *a, socklen_t n) {
-    return fail(ENOTSOCK);
+    return named_socket_call("bind", fd, a, n);
 }
-int listen(int fd, int backlog) { return fail(ENOTSOCK); }
+int connect(int fd, const struct sockaddr *a, socklen_t n) {
+    return named_socket_call("connect", fd, a, n);
+}
+int listen(int fd, int backlog) {
+    int e = socket_call("listen", fd, "", NULL, 0);
+    return e ? fail(e) : 0;
+}
+int accept4(int fd, struct sockaddr *a, socklen_t *n, int flags) {
+    int new, e;
+    while ((e = socket_call("accept", fd, "", &new, sizeof new)) == EINTR)
+        if (interrupted() & NO_RESTART)
+            break;
+    if (e)
+        return fail(e);
+    if (a && n && *n >= sizeof a->sa_family) {
+        a->sa_family = AF_UNIX;
+        *n = sizeof a->sa_family;
+    }
+    return new_socket(new, flags);
+}
+int accept(int fd, struct sockaddr *a, socklen_t *n) {
+    return accept4(fd, a, n, 0);
+}
+int shutdown(int fd, int how) {
+    char member[16];
+    snprintf(member, sizeof member, ",\"how\":%d", how);
+    int e = socket_call("shutdown", fd, member, NULL, 0);
+    return e ? fail(e) : 0;
+}
 int setsockopt(int fd, int level, int name, const void *v, socklen_t n) {
-    return fail(ENOTSOCK);
+    return fd_open(fd) ? 0 : fail(EBADF);
+}
+int getsockopt(int fd, int level, int name, void *v, socklen_t *n) {
+    if (!fd_open(fd))
+        return fail(EBADF);
+    memset(v, 0, *n); /* no error, user root */
+    if (level == SOL_SOCKET && name == SO_TYPE && *n >= sizeof(int))
+        *(int *)v = SOCK_STREAM;
+    return 0;
+}
+static int unnamed(int fd, struct sockaddr *a, socklen_t *n) {
+    struct stat st;
+    if (fstat(fd, &st))
+        return -1;
+    if (!S_ISSOCK(st.st_mode))
+        return fail(ENOTSOCK);
+    if (*n >= sizeof a->sa_family)
+        a->sa_family = AF_UNIX;
+    *n = sizeof a->sa_family;
+    return 0;
 }
 int getsockname(int fd, struct sockaddr *a, socklen_t *n) {
-    return fail(ENOTSOCK);
+    return unnamed(fd, a, n);
 }
 int getpeername(int fd, struct sockaddr *a, socklen_t *n) {
-    return fail(ENOTSOCK);
+    return unnamed(fd, a, n);
 }
+/* Descriptors arrive with the first byte that is written after "pass_fds" */
+ssize_t sendmsg(int fd, const struct msghdr *m, int flags) {
+    struct msghdr header = *m;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&header); c;
+         c = CMSG_NXTHDR(&header, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+            continue;
+        const int *fds = (const int *)CMSG_DATA(c);
+        int count = (c->cmsg_len - CMSG_LEN(0)) / sizeof *fds;
+        char member[16 + 12 * 64];
+        int size = snprintf(member, sizeof member, ",\"fds\":[");
+        if (count > 64)
+            return fail(EINVAL);
+        for (int i = 0; i < count; i++)
+            size += snprintf(member + size, sizeof member - size, "%s%d",
+                             i ? "," : "", fds[i]);
+        snprintf(member + size, sizeof member - size, "]");
+        int e = socket_call("pass_fds", fd, member, NULL, 0);
+        if (e)
+            return fail(e);
+    }
+    __wasi_size_t done;
+    __wasi_errno_t e = restart_fd_write(fd, (const __wasi_ciovec_t *)m->msg_iov,
+                                        m->msg_iovlen, &done);
+    if (e == EPIPE && !(flags & MSG_NOSIGNAL))
+        raise(SIGPIPE);
+    return e ? fail(e) : done;
+}
+ssize_t recvmsg(int fd, struct msghdr *m, int flags) {
+    __wasi_size_t done;
+    if (flags & MSG_PEEK)
+        return fail(EOPNOTSUPP);
+    __wasi_errno_t e = restart_fd_read(fd, (const __wasi_iovec_t *)m->msg_iov,
+                                       m->msg_iovlen, &done);
+    if (e)
+        return fail(e);
+    m->msg_flags = 0;
+    size_t space = m->msg_controllen;
+    m->msg_controllen = 0;
+    if (!m->msg_control || space < CMSG_SPACE(sizeof(int)))
+        return done;
+    int result[1 + 64] = {0}; /* the number of descriptors and descriptors */
+    size_t max = (space - CMSG_LEN(0)) / sizeof(int);
+    if (max > 64)
+        max = 64;
+    if (socket_call("take_fds", fd, "", result, (1 + max) * sizeof(int)) ||
+        !result[0])
+        return done;
+    struct cmsghdr *c = m->msg_control;
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(result[0] * sizeof(int));
+    memcpy(CMSG_DATA(c), result + 1, result[0] * sizeof(int));
+    for (int i = 1; i <= result[0]; i++) {
+        new_fd(result[i]);
+        if (flags & MSG_CMSG_CLOEXEC)
+            set_cloexec(result[i], 1);
+    }
+    m->msg_controllen = CMSG_SPACE(result[0] * sizeof(int));
+    if (m->msg_controllen > space)
+        m->msg_controllen = space;
+    return done;
+}
+ssize_t send(int fd, const void *b, size_t n, int flags) {
+    struct iovec v = {(void *)b, n};
+    return sendmsg(fd, &(struct msghdr){.msg_iov = &v, .msg_iovlen = 1}, flags);
+}
+ssize_t recv(int fd, void *b, size_t n, int flags) {
+    struct iovec v = {b, n};
+    return recvmsg(fd, &(struct msghdr){.msg_iov = &v, .msg_iovlen = 1}, flags);
+}
+ssize_t sendto(int fd, const void *b, size_t n, int flags,
+               const struct sockaddr *a, socklen_t size) {
+    return a ? fail(EISCONN) : send(fd, b, n, flags);
+}
+ssize_t recvfrom(int fd, void *b, size_t n, int flags, struct sockaddr *a,
+                 socklen_t *size) {
+    if (a && size)
+        unnamed(fd, a, size);
+    return recv(fd, b, n, flags);
+}
+
+int h_errno;
 const char *hstrerror(int e) { return "No network"; }
 const char *gai_strerror(int e) { return "No network"; }
 struct hostent *gethostbyname(const char *name) {

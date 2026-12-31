@@ -31,5 +31,6 @@ int sched_getaffinity(pid_t, size_t, void *);
 char *ttyname(int);
 char *getpass(const char *);
 char *getlogin(void);
+void tzset(void);
 
 #endif

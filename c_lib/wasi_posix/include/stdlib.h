@@ -11,4 +11,10 @@ int mkstemps(char *, int);
 char *mkdtemp(char *);
 char *mktemp(char *);
 int system(const char *);
+int posix_openpt(int);
+int getpt(void);
+int grantpt(int);
+int unlockpt(int);
+char *ptsname(int);
+int ptsname_r(int, char *, size_t);
 #endif
