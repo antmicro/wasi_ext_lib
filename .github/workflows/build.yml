@@ -18,7 +18,6 @@ jobs:
       WASI_SDK_VERSION_FULL: "33.0"
       WASI_SDK_HASH: "0ba8b5bfaeb2adf3f29bab5841d76cf5318ab8e1642ea195f88baba1abd47bce"
       WASI_SDK_PATH: "/opt/wasi-sdk"
-      CC: "/opt/wasi-sdk/bin/clang"
     steps:
       - name: Install dependencies
         run: |
@@ -37,7 +36,7 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v7
       - name: Build
-        run: cargo build --target wasm32-wasip1 --release --features hterm
+        run: cargo build --target wasm32-wasip1 --release --all-features
       - name: Build threads
         run: RUSTFLAGS="-C target-feature=-crt-static,+atomics,+bulk-memory,+mutable-globals -C link-arg=--max-memory=4294967296" cargo build --target wasm32-wasip1-threads --release --features hterm
       - name: Run C linter
@@ -46,11 +45,7 @@ jobs:
         run: cd c_lib && ${WASI_SDK_PATH}/bin/clang-format --style=file --dry-run -Werror *.[ch]
       - name: Run Rust linter
         run: |
-          cargo clippy --target wasm32-wasip1 --release -- -Dwarnings
-          cargo clippy --target wasm32-wasip1-threads --release -- -Dwarnings
-      - name: Run Rust linter with hterm feature
-        run: |
-          cargo clippy --target wasm32-wasip1 --features hterm --release -- -Dwarnings
-          cargo clippy --target wasm32-wasip1-threads --features hterm --release -- -Dwarnings
+          cargo clippy --target wasm32-wasip1 --all-features --release -- -Dwarnings
+          cargo clippy --target wasm32-wasip1-threads --all-features --release -- -Dwarnings
       - name: Run Rust formater
         run: cargo fmt --check
