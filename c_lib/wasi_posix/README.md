@@ -32,5 +32,5 @@ Do not link `wasi_c_sup` to the same program, because it has functions with the 
   To run handlers also in loops without function calls, compile the file with `-fsanitize-coverage=bb,trace-pc`
   instead of the default `func,trace-pc`.
 - There is one user, root. Changes of owners, permissions and limits succeed, but have no effect.
-- Arguments and environment variables of new programs must be valid UTF-8.
+- Names of files must be valid UTF-8.
 - There is no network and no support for threads.

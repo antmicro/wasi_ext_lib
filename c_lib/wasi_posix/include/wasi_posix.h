@@ -12,6 +12,7 @@
 #include <sys/sysinfo.h> /* programs include it only if __linux__ is defined */
 
 struct timeval;
+struct timespec;
 
 /* vfork() must expand in the frame of the caller: that frame is alive when
  * exec*() or _exit() in the "child" jumps back and returns the pid. */
@@ -25,6 +26,7 @@ pid_t wasi_posix_vfork_pid(void);
 pid_t wasi_posix_fork(void (*child)(void *), void *arg);
 
 int settimeofday(const struct timeval *, const void *);
+int clock_settime(clockid_t, const struct timespec *);
 int sched_getaffinity(pid_t, size_t, void *);
 char *ttyname(int);
 

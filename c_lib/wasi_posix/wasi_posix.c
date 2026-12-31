@@ -41,7 +41,6 @@
 #include <unistd.h>
 #include <wasi/api.h>
 #include <wasi_ext_lib.h>
-#include <third_party/json/json.h>
 
 extern int __real_open(const char *, int, ...);
 extern int __real_close(int);
@@ -272,45 +271,89 @@ static int is_executable(const char *path) {
     return !memcmp(m, "\0asm", 4) || !memcmp(m, "#!", 2);
 }
 
+/* Length of the UTF-8 character at `s`, 0 if it is not valid */
+static int utf8_length(const unsigned char *s) {
+    int n = *s < 0x80 ? 1 : *s < 0xc2 ? 0 : *s < 0xe0 ? 2 : *s < 0xf0 ? 3 : 4;
+    if (*s > 0xf4)
+        return 0;
+    for (int i = 1; i < n; i++)
+        if ((s[i] & 0xc0) != 0x80)
+            return 0;
+    /* too long, a surrogate or above U+10FFFF */
+    if ((*s == 0xe0 && s[1] < 0xa0) || (*s == 0xed && s[1] > 0x9f) ||
+        (*s == 0xf0 && s[1] < 0x90) || (*s == 0xf4 && s[1] > 0x8f))
+        return 0;
+    return n;
+}
+
+/* Write a JSON string. The request must be valid UTF-8, so other bytes are
+ * lone surrogates from U+DC80 to U+DCFF, which the kernel changes back. */
+static void put_string(FILE *f, const char *text, size_t length) {
+    const unsigned char *s = (const unsigned char *)text, *end = s + length;
+    fputc('"', f);
+    while (s < end) {
+        int n = utf8_length(s);
+        if (n == 0)
+            fprintf(f, "\\udc%02x", *s);
+        else if (*s < ' ' || *s == '"' || *s == '\\')
+            fprintf(f, "\\u%04x", *s);
+        else
+            fwrite(s, 1, n, f);
+        s += n ? n : 1;
+    }
+    fputc('"', f);
+}
+static void put_member(FILE *f, const char *name, const char *text) {
+    fprintf(f, ",\"%s\":", name);
+    put_string(f, text, strlen(text));
+}
+
 /* wasi_ext_spawn() has no parameters for argv[0] and for the complete
  * environment */
 static int spawn_program(const char *path, char *const argv[],
                          char *const envp[], int background, int *pid) {
     struct frame *f = background ? &frames[depth - 1] : NULL;
-    JsonNode *root = json_mkobject(), *args = json_mkarray(),
-             *env = json_mkobject();
-    json_append_member(root, "path", json_mkstring(path));
-    if (argv[0]) {
-        /* The request must be valid UTF-8. Programs like BusyBox set this bit
-         * in argv[0] when they execute themselves again. */
-        argv[0][0] &= 0x7f;
-        json_append_member(root, "argv0", json_mkstring(argv[0]));
-        for (int i = 1; argv[i]; i++)
-            json_append_element(args, json_mkstring(argv[i]));
+    char *request = NULL;
+    size_t size;
+    FILE *r = open_memstream(&request, &size);
+    if (!r)
+        return -ENOMEM;
+
+    fprintf(r,
+            "{\"clear_env\":true,\"background\":%s,\"exec\":%s,"
+            "\"ignored_signals\":%u,\"redirects_ptr\":0,\"n_redirects\":0",
+            background ? "true" : "false", background ? "false" : "true",
+            handler_mask(1));
+    if (f && f->pgid >= 0) /* the program must not start in a wrong group */
+        fprintf(r, ",\"pgid\":%d,\"session\":%s,\"foreground\":%s",
+                pgrp_in(f->pgid), f->session ? "true" : "false",
+                f->tty >= 0 ? "true" : "false");
+    put_member(r, "path", path);
+    if (argv[0])
+        put_member(r, "argv0", argv[0]);
+    fputs(",\"args\":[", r);
+    for (int i = 1; argv[0] && argv[i]; i++) {
+        if (i > 1)
+            fputc(',', r);
+        put_string(r, argv[i], strlen(argv[i]));
     }
-    json_append_member(root, "args", args);
-    for (; envp && *envp; envp++) {
-        char *eq = strchr(*envp, '=');
+    fputs("],\"extended_env\":{", r);
+    for (const char *separator = ""; envp && *envp; envp++) {
+        const char *eq = strchr(*envp, '=');
         if (!eq)
             continue;
-        char *name = strndup(*envp, eq - *envp);
-        json_append_member(env, name, json_mkstring(eq + 1));
-        free(name);
+        fputs(separator, r);
+        put_string(r, *envp, eq - *envp);
+        fputc(':', r);
+        put_string(r, eq + 1, strlen(eq + 1));
+        separator = ",";
     }
-    json_append_member(root, "extended_env", env);
-    json_append_member(root, "clear_env", json_mkbool(true));
-    json_append_member(root, "background", json_mkbool(background));
-    json_append_member(root, "exec", json_mkbool(!background));
-    json_append_member(root, "ignored_signals", json_mknumber(handler_mask(1)));
-    if (f && f->pgid >= 0) { /* the program must not start in a wrong group */
-        json_append_member(root, "pgid", json_mknumber(pgrp_in(f->pgid)));
-        json_append_member(root, "session", json_mkbool(f->session));
-        json_append_member(root, "foreground", json_mkbool(f->tty >= 0));
+    fputs("}}", r);
+    if (fclose(r)) {
+        free(request);
+        return -ENOMEM;
     }
-    json_append_member(root, "redirects_ptr", json_mknumber(0));
-    json_append_member(root, "n_redirects", json_mknumber(0));
-    char *request = json_stringify(0, root, " ");
-    json_delete(root);
+
     int out[2] = {0, -1}; /* error, pid */
     int rc = __syscall("spawn", request, (uint8_t *)out, sizeof out);
     free(request);
@@ -336,9 +379,10 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
         return fail(ENOEXEC);
     fflush(NULL);
     /* programs without this library find the root directory only at fd 3 */
-    if (!fd_open(3)) {
+    if (!fd_open(3) || get_cloexec(3)) {
         save_fd(3);
         __wasi_fd_renumber(ROOT_FD, 3);
+        set_cloexec(3, 0);
     }
     int pid = -1;
     /* exec without vfork: the kernel ends this process together with the new
@@ -603,7 +647,18 @@ int fchdir(int fd) { return fail(ENOSYS); }
     }
 STAT_WRAP(stat, (const char *p, struct stat *st), (p, st))
 STAT_WRAP(lstat, (const char *p, struct stat *st), (p, st))
-STAT_WRAP(fstat, (int fd, struct stat *st), (fd, st))
+extern int __real_fstat(int fd, struct stat *st);
+int __wrap_fstat(int fd, struct stat *st) {
+    __wasi_fdstat_t f;
+    if (__real_fstat(fd, st))
+        return -1;
+    /* the kernel describes pipes as regular files here, but not in fdstat */
+    if (S_ISREG(st->st_mode) && __wasi_fd_fdstat_get(fd, &f) == 0 &&
+        f.fs_filetype == __WASI_FILETYPE_CHARACTER_DEVICE)
+        st->st_mode = (st->st_mode & ~S_IFMT) | S_IFIFO;
+    st->st_mode |= 0755;
+    return 0;
+}
 
 /* ---- terminal ---- */
 static int tty_check(int fd) {
@@ -1148,10 +1203,18 @@ int __wrap_statvfs(const char *p, struct statvfs *s) {
     uint64_t size[2]; /* total, free */
     if (absolute(p, path))
         return -1;
-    JsonNode *root = json_mkobject();
-    json_append_member(root, "path", json_mkstring(path));
-    char *request = json_stringify(0, root, " ");
-    json_delete(root);
+    char *request = NULL;
+    size_t length;
+    FILE *r = open_memstream(&request, &length);
+    if (!r)
+        return -1;
+    fputs("{\"path\":", r);
+    put_string(r, path, strlen(path));
+    fputc('}', r);
+    if (fclose(r)) {
+        free(request);
+        return fail(ENOMEM);
+    }
     int e = __syscall("statfs", request, (uint8_t *)size, sizeof size);
     free(request);
     if (e)
@@ -1303,6 +1366,9 @@ int getrlimit(int r, struct rlimit *l) {
 }
 int setrlimit(int r, const struct rlimit *l) { return 0; }
 int settimeofday(const struct timeval *t, const void *z) { return fail(EPERM); }
+int clock_settime(clockid_t clock, const struct timespec *t) {
+    return fail(EPERM);
+}
 int sched_getaffinity(pid_t p, size_t n, void *m) {
     memset(m, 0, n);
     for (int i = count_processors(); i--;)
