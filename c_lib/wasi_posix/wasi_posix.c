@@ -1204,24 +1204,6 @@ int login_tty(int fd) {
         close(fd);
     return 0;
 }
-pid_t forkpty(int *master, char *name, const struct termios *t,
-              const struct winsize *w) {
-    int slave;
-    if (openpty(master, &slave, name, t, w))
-        return -1;
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(*master);
-        login_tty(slave);
-        return 0;
-    }
-    int e = errno;
-    close(slave);
-    if (pid < 0)
-        close(*master);
-    errno = e;
-    return pid;
-}
 
 /* ---- signals ----
  * The kernel knows which signals have a handler or are ignored. It interrupts a
@@ -1232,7 +1214,7 @@ pid_t forkpty(int *master, char *name, const struct termios *t,
 #define SIGBIT(s) (1ULL << ((s) - 1))
 
 #ifdef WASI_POSIX_DYNAMIC
-extern int __dl_events[3];
+extern int __dl_state[4];
 #endif
 static unsigned handler_mask(int ignored) {
     unsigned m = 0;
@@ -1341,8 +1323,8 @@ void __sanitizer_cov_trace_pc(void) {
     /* Load a library that a different thread has opened, before this thread can
      * call a function in it, see dl.c */
     static _Thread_local int libraries;
-    if (__atomic_load_n(&__dl_events[0], __ATOMIC_RELAXED) != libraries) {
-        libraries = __dl_events[0];
+    if (__atomic_load_n(&__dl_state[0], __ATOMIC_RELAXED) != libraries) {
+        libraries = __dl_state[0];
         __wasi_sched_yield();
     }
 #endif

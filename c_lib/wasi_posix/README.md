@@ -71,9 +71,11 @@ For C++, add `--driver-mode=g++ -fwasm-exceptions`. Exceptions can go from one l
 Programs can open more libraries with `dlopen`. Running threads get them also.
 
 - Compile all objects with `--dynamic`. All files of a program have to be made with the same version of wasi-sdk.
-- These programs always have threads. `fork` fails with `ENOSYS`, but `vfork` and `wasi_posix_fork` work.
+- These programs always have threads.
+- `fork` needs `--dynamic --fork` for the program and for each library that has a function on the stack when the program calls `fork`. Other libraries do not need it. If a function on the stack does not support it, for instance `qsort`, `fork` fails with `ENOSYS`. `vfork` and `wasi_posix_fork` always work.
 - A library can not use a thread-local variable of a different library.
-- `dlclose` does not remove a library from memory. `RTLD_LOCAL` and `RTLD_NEXT` have no special effect.
+- `dlclose` removes a library if no other library uses it and no thread has C++ objects with a destructor of it. Other threads release it at their next call of the kernel.
+- `RTLD_LOCAL` and `RTLD_NEXT` have no special effect.
 - The name of a library is its file name, `-soname` is ignored.
 - A thread loads the libraries of other threads when it calls a function or the kernel. A loop without calls must not wait for a pointer to a function of a new library.
 

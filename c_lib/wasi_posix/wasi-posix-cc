@@ -4,12 +4,13 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # clang with the configuration of wasi_posix:
-#   wasi-posix-cc [--fork | --dynamic] [-pthread] arguments of clang...
+#   wasi-posix-cc [--fork] [--dynamic] [-pthread] arguments of clang...
 # --fork: the program can call fork(). A linked program is converted with
 # wasm-opt. Objects have to be compiled with this option also.
 # --dynamic: make a program that uses shared libraries, or a shared library with
 # -shared. Objects have to be compiled with this option also. These programs
-# need ld-jswasi.so in /usr/lib, and they can not call fork().
+# need ld-jswasi.so in /usr/lib. With --fork, the program can call fork() if all
+# libraries that have a function on the stack at this time also have this option.
 # Environment: WASI_SDK_PATH, WASM_OPT (wasm-opt), WASM_OPT_FLAGS (-O2)
 set -e
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -58,16 +59,27 @@ if [ "$dynamic" ]; then
 			-Wl,--export-if-defined=__wasm_call_ctors,--export-if-defined=__wasm_init_tls \
 			-Wl,--export-if-defined=__tls_size,--export-if-defined=__tls_align \
 			-Wl,--export-if-defined=__tls_base,-Bdynamic,$undefined \
-			"-Wl,--allow-undefined-file=$dir/lib-dynamic/tags.txt" "$@" -x none "$dir/lib-dynamic/libunwind_part.a" \
-			"$dir/lib-dynamic/ld-jswasi.so"
+			"-Wl,--allow-undefined-file=$dir/lib-dynamic/tags.txt" "$@" \
+			-x none "$dir/lib-dynamic/libunwind_part.a" \
+			${fork:+"$dir/lib-dynamic/libforkpty.a"} "$dir/lib-dynamic/ld-jswasi.so"
 	fi
 	"${WASI_SDK_PATH:?}/bin/clang" --target=wasm32-wasip1-threads -pthread \
-		--config="$dir/wasi_posix_dynamic.cfg" "$@"
+		--config="$dir/wasi_posix_dynamic${fork:+_fork}.cfg" "$@"
 	[ "$link" ] && [ -f "$out" ] || exit 0
 	"$dir/wasi-posix-dylink" table "$out" "$out"
 	# A program can call a function with a pointer of a different type. All modules
 	# of a process must have the same number of parameters for it.
-	optimize --enable-threads --pass-arg=max-func-params@32 --fpcast-emu ${WASM_OPT_FLAGS--O2}
+	set -- --enable-threads --pass-arg=max-func-params@32 --fpcast-emu
+	if [ "$fork" ]; then
+		"$dir/wasi-posix-dylink" imports "$out" "$dir/lib-dynamic/ld-jswasi.so" >"$out.imports"
+		[ -s "$out.imports" ] || echo none.none >"$out.imports"
+		optimize "$@" --asyncify "--pass-arg=asyncify-imports@@$out.imports" \
+			${WASM_OPT_FLAGS--O2} --translate-to-exnref
+		rm "$out.imports"
+		"$dir/wasi-posix-dylink" mark "$out" "$out"
+	else
+		optimize "$@" ${WASM_OPT_FLAGS--O2}
+	fi
 	exit 0
 fi
 

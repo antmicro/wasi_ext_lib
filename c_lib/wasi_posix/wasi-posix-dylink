@@ -9,6 +9,12 @@ wasi-posix-dylink table FILE OUTPUT
     the same number for the address of a function, and the module that defines
     the function knows it. The custom section "jswasi.functions" has the
     position of each exported function, in the order of exports.
+wasi-posix-dylink imports FILE STUB
+    Print the imported functions that can call fork(): all functions that STUB
+    does not have, and fork() itself.
+wasi-posix-dylink mark FILE OUTPUT
+    Add ".fork" to the name of each function. The dynamic linker looks for it in
+    the stack, to know if all functions there support fork().
 wasi-posix-dylink stub FILE OUTPUT
     Make a shared library without code that has the exports of FILE, to link
     programs with it.
@@ -219,6 +225,60 @@ def add_functions(sections):
         dylink[1] = data
 
 
+def read_imports(sections):
+    """Names of imported functions"""
+    reader, names = Reader(find(sections, 2)[1]), []
+    for _ in range(reader.number()):
+        reader.bytes()
+        name, kind = reader.bytes(), reader.byte()
+        if kind == FUNCTION:
+            reader.number()
+            names.append(name)
+        elif kind == TABLE:
+            reader.byte()
+            reader.limits()
+        elif kind == MEMORY:
+            reader.limits()
+        elif kind == GLOBAL:
+            reader.bytes(2)
+        elif kind == TAG:
+            reader.byte()
+            reader.number()
+    return names
+
+
+def print_imports(sections, stub):
+    others = {name for name, _, _ in read_exports(stub)} - {b"fork"}
+    for name in read_imports(sections):
+        if name not in others:
+            print(f"env.{name.decode()}")
+
+
+def mark_functions(sections):
+    names = {}
+    section = find_custom(sections, b"name")
+    if section is not None:
+        sections.remove(section)
+        reader = Reader(section[1])
+        reader.bytes()
+        while reader.pos < len(section[1]):
+            kind, content = reader.byte(), Reader(reader.bytes())
+            if kind == 1:
+                for _ in range(content.number()):
+                    index = content.number()
+                    names[index] = content.bytes()
+    start = len(read_imports(sections))
+    count = Reader(find(sections, 3)[1]).number()
+    functions = [
+        number(index) + string(names.get(index, b"") + b".fork")
+        for index in range(start, start + count)
+    ]
+    # wasm-ld wants it before other custom sections
+    last = max(i for i, (identifier, _) in enumerate(sections) if identifier)
+    names = string(b"name") + b"\1" + string(vector(functions))
+    sections.insert(last + 1, [0, names])
+
+
 def make_stub(sections):
     reader = Reader(find(sections, 1)[1])
     types_data = find(sections, 1)[1]
@@ -276,12 +336,16 @@ def make_stub(sections):
 
 
 def main():
-    if len(sys.argv) != 4 or sys.argv[1] not in ("table", "stub"):
+    if len(sys.argv) != 4 or sys.argv[1] not in ("table", "imports", "mark", "stub"):
         sys.exit(__doc__)
     sections = read_sections(sys.argv[2])
     try:
+        if sys.argv[1] == "imports":
+            return print_imports(sections, read_sections(sys.argv[3]))
         if sys.argv[1] == "stub":
             sections = make_stub(sections)
+        elif sys.argv[1] == "mark":
+            mark_functions(sections)
         else:
             add_functions(sections)
     except ValueError as error:

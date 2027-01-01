@@ -77,12 +77,15 @@ define wasi_posix_dynamic
 	mkdir -p $(wasi_posix_out)/lib-dynamic
 	install -m 755 wasi_posix/wasi-posix-dylink $(wasi_posix_out)/
 	sed $(wasi_posix_dynamic_config) wasi_posix/wasi_posix.cfg >$(wasi_posix_out)/wasi_posix_dynamic.cfg
+	sed 's/legacy-eh=false/legacy-eh=true/' $(wasi_posix_out)/wasi_posix_dynamic.cfg >$(wasi_posix_out)/wasi_posix_dynamic_fork.cfg
 	set -e; cd $(wasi_posix_out)/lib-dynamic; \
 	$(cc) --target=wasm32-wasip1-threads -pthread $(CFLAGS) -O -fPIC -c $(CURDIR)/wasi_posix/unwind_part.c -o unwind_part.o; \
 	$(ar) rcs libunwind_part.a unwind_part.o; \
+	../wasi-posix-cc --dynamic --fork $(CFLAGS) $(wasi_posix_lib_flags) -Os -c $(CURDIR)/wasi_posix/forkpty.c -o forkpty.o; \
+	$(ar) rcs libforkpty.a forkpty.o; \
 	$(cc) --target=wasm32-wasip1-threads -pthread $(CFLAGS) --config=../wasi_posix_threads.cfg \
 		-fno-sanitize-coverage=func,trace-pc $(wasi_posix_lib_flags) -DWASI_POSIX_DYNAMIC -Os \
-		$(CURDIR)/wasi_posix/dl.c $(CURDIR)/wasi_posix/wasi_posix.c -o dl.o \
+		$(CURDIR)/wasi_posix/dl.c $(CURDIR)/wasi_posix/wasi_posix.c $(CURDIR)/wasi_posix/forkpty.c -o dl.o \
 		-Wl,--strip-debug,--allow-multiple-definition,--export-all,--export-table,--growable-table \
 		-Wl,--whole-archive ../lib-threads/libwasi_ext_lib.a \
 		$(addprefix $(wasi_posix_sysroot)/lib,c.a m.a setjmp.a wasi-emulated-mman.a wasi-emulated-process-clocks.a wasi-emulated-getpid.a) \
@@ -105,10 +108,10 @@ wasi_posix: $(bin_dir) wasi-sdk-path
 	install -m 755 wasi_posix/wasi-posix-cc $(wasi_posix_out)/
 	cp wasi_ext_lib.h $(wasi_posix_out)/include/
 	cp -r $(third_party_dir)/termios $(third_party_dir)/json $(wasi_posix_out)/include/third_party/
-	$(call wasi_posix_variant,,,wasm32-wasip1,wasi_posix)
-	$(call wasi_posix_variant,-fork,$(wasi_posix_fork_config),wasm32-wasip1,wasi_posix fork)
-	$(call wasi_posix_variant,-threads,$(wasi_posix_threads_config),wasm32-wasip1-threads,wasi_posix)
-	$(call wasi_posix_variant,-threads-fork,$(wasi_posix_threads_config) $(wasi_posix_fork_config),wasm32-wasip1-threads,wasi_posix fork)
+	$(call wasi_posix_variant,,,wasm32-wasip1,wasi_posix forkpty)
+	$(call wasi_posix_variant,-fork,$(wasi_posix_fork_config),wasm32-wasip1,wasi_posix forkpty fork)
+	$(call wasi_posix_variant,-threads,$(wasi_posix_threads_config),wasm32-wasip1-threads,wasi_posix forkpty)
+	$(call wasi_posix_variant,-threads-fork,$(wasi_posix_threads_config) $(wasi_posix_fork_config),wasm32-wasip1-threads,wasi_posix forkpty fork)
 
 # This one needs wasm-opt also
 wasi_posix_dynamic: wasi_posix
