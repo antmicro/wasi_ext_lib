@@ -497,6 +497,57 @@ struct fork_state {
     void *tls; /* data of the thread that calls fork() */
 };
 
+/* The kernel copies the memory while other threads run. The copy of the heap is
+ * only good if no thread changes it at this time. */
+#ifdef _REENTRANT
+static int allocating;  /* number of threads in functions of the heap */
+static void *copying;   /* TLS_BASE of the thread that waits for the copy */
+static void enter_heap(void) {
+    for (;;) {
+        __atomic_add_fetch(&allocating, 1, __ATOMIC_SEQ_CST);
+        void *thread = __atomic_load_n(&copying, __ATOMIC_SEQ_CST);
+        if (thread == NULL || thread == TLS_BASE)
+            return;
+        __atomic_sub_fetch(&allocating, 1, __ATOMIC_SEQ_CST);
+        LOCK();
+        UNLOCK();
+    }
+}
+static void leave_heap(void) {
+    __atomic_sub_fetch(&allocating, 1, __ATOMIC_SEQ_CST);
+}
+static void start_copy(void) {
+    __atomic_store_n(&copying, TLS_BASE, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&allocating, __ATOMIC_SEQ_CST))
+        __wasi_sched_yield();
+}
+static void end_copy(void) { __atomic_store_n(&copying, NULL, __ATOMIC_SEQ_CST); }
+
+#define HEAP_FUNCTION(type, name, parameters, arguments)                       \
+    type __real_##name parameters;                                             \
+    type __wrap_##name parameters {                                            \
+        enter_heap();                                                          \
+        type result = __real_##name arguments;                                 \
+        leave_heap();                                                          \
+        return result;                                                         \
+    }
+HEAP_FUNCTION(void *, malloc, (size_t size), (size))
+HEAP_FUNCTION(void *, calloc, (size_t count, size_t size), (count, size))
+HEAP_FUNCTION(void *, realloc, (void *p, size_t size), (p, size))
+HEAP_FUNCTION(void *, aligned_alloc, (size_t align, size_t size), (align, size))
+HEAP_FUNCTION(int, posix_memalign, (void **p, size_t align, size_t size),
+              (p, align, size))
+void __real_free(void *);
+void __wrap_free(void *p) {
+    enter_heap();
+    __real_free(p);
+    leave_heap();
+}
+#else
+#define start_copy() (void)0
+#define end_copy() (void)0
+#endif
+
 pid_t wasi_posix_fork(void (*child)(void *), void *arg) {
     struct fork_state s = {child, arg, TLS_BASE};
     int pid;
@@ -504,8 +555,10 @@ pid_t wasi_posix_fork(void (*child)(void *), void *arg) {
         return fail(ENOSYS); /* not in the "child" of vfork() */
     signals_init();
     LOCK();
+    start_copy();
     int e = syscall_ints("fork", &pid, sizeof pid, "{\"arg\":%d}",
                          (int)(intptr_t)&s);
+    end_copy();
     UNLOCK();
     return e ? fail(e) : pid;
 }
@@ -518,6 +571,7 @@ __attribute__((used)) static void fork_child(int pid, struct fork_state *s) {
     my_pid = pid;
     children = NULL;
     pending = 0;
+    end_copy();
     UNLOCK();
     wasi_posix_call_child(s->child, s->arg);
     exit(0);

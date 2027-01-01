@@ -26,22 +26,17 @@
  */
 int __syscall(const char *command, char *args, uint8_t *output_buf,
               size_t output_buf_len) {
-    char *ptr;
-    asprintf(&ptr, "%p", args);
-    JsonNode *root = json_mkobject();
-    json_append_member(root, "command", json_mkstring(command));
-    json_append_member(root, "buf_len", json_mknumber((double)strlen(args)));
-    json_append_member(root, "buf_ptr", json_mkstring(ptr));
-
-    char *serialized = json_stringify(1, root, " ");
-    json_delete(root);
+    // No malloc(), a copy of a process can use this function before exec
+    char request[128];
+    // The size is limited, and snprintf_s does not exist in wasi-libc
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    snprintf(request, sizeof request,
+             "!{\"command\":\"%s\",\"buf_len\":%zu,\"buf_ptr\":\"%p\"}",
+             command, strlen(args), args);
 
     size_t written;
-    int err = __wasi_path_readlink(3, serialized, output_buf, output_buf_len,
-                                   &written);
-    free(ptr);
-    free(serialized);
-    return err;
+    return __wasi_path_readlink(3, request, output_buf, output_buf_len,
+                                &written);
 }
 
 int wasi_ext_mount(int source_fd, const char *source_path, int target_fd,
