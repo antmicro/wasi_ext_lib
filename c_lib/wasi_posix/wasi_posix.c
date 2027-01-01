@@ -16,6 +16,9 @@
 #include <grp.h>
 #include <limits.h>
 #include <linux/fb.h>
+#include <linux/input.h>
+#include <linux/kd.h>
+#include <linux/vt.h>
 #include <mntent.h>
 #include <netdb.h>
 #include <net/if.h>
@@ -731,56 +734,97 @@ int tcgetattr(int fd, struct termios *t) {
 int tcsetattr(int fd, int a, const struct termios *t) {
     return tty_check(fd) ? -1 : neg(wasi_ext_tcsetattr(fd, a, t));
 }
-/* ---- framebuffer ----
- * A mapping of /dev/fb0 is an ordinary buffer. The kernel copies its changes to
- * the screen once for each refresh, when the program calls the kernel or waits.
+/* ---- framebuffer, input devices and the console ----
  * The numbers of requests in Linux do not have the direction and the size of
  * the data, but the kernel needs them. */
-#define FB_IOCTL(request, direction, type)                                     \
-    direction(0x46, (request) & 0xff, sizeof(type))
-static char *fb_memory; /* the kernel supports one mapping in a process */
+#define REQUEST(request, direction, type)                                      \
+    ((unsigned)direction(((request) >> 8 & 0xff), ((request) & 0xff),          \
+                         sizeof(type)))
+#define _IOWR_POSIX(maj, func, size) _IOC(3U, maj, func, size)
+/* The argument is a number, not a pointer */
+static int value_ioctl(int fd, unsigned req, void *arg) {
+    int value = (int)(intptr_t)arg;
+    return neg(wasi_ext_ioctl(fd, REQUEST(req, _IOW, int), &value));
+}
+static int is_device(int fd) {
+    struct stat st;
+    return !fstat(fd, &st) && S_ISCHR(st.st_mode) && !__wrap_isatty(fd);
+}
+
+/* A mapping of /dev/fb0 is an ordinary buffer. The kernel copies its changes to
+ * the screen, and changes of other programs to the buffer, once for each
+ * refresh, when the program calls the kernel or waits. All mappings share the
+ * buffer. */
+static char *fb_memory;
 static size_t fb_length;
+static int fb_mappings;
 static void fb_copy(void) {
     if (fb_memory)
         syscall_ints("framebuffer_copy", NULL, 0, "{}");
 }
 static int is_fb(int fd) {
-    struct stat st;
-    return !fstat(fd, &st) && S_ISCHR(st.st_mode) && !__wrap_isatty(fd) &&
-           !wasi_ext_ioctl(fd, FB_IOCTL(FBIOGET_FSCREENINFO, _IOR,
-                                        struct fb_fix_screeninfo),
-                           &(struct fb_fix_screeninfo){0});
+    struct fb_fix_screeninfo info;
+    return is_device(fd) &&
+           !wasi_ext_ioctl(fd,
+                           REQUEST(FBIOGET_FSCREENINFO, _IOR,
+                                   struct fb_fix_screeninfo),
+                           &info);
+}
+/* The kernel gets the first color, the number of colors and the colors */
+#define FB_COLORS 256
+static int fb_colors(int fd, unsigned req, struct fb_cmap *map) {
+    struct {
+        uint32_t start, len;
+        uint16_t colors[FB_COLORS][3];
+    } data = {map->start, map->len};
+    if (map->len > FB_COLORS)
+        return fail(EINVAL);
+    if (req == FBIOPUTCMAP) {
+        for (int i = 0; i < map->len; i++) {
+            data.colors[i][0] = map->red[i];
+            data.colors[i][1] = map->green[i];
+            data.colors[i][2] = map->blue[i];
+        }
+        return neg(wasi_ext_ioctl(fd, REQUEST(req, _IOW, data), &data));
+    }
+    if (neg(wasi_ext_ioctl(fd, REQUEST(req, _IOWR_POSIX, data), &data)))
+        return -1;
+    for (int i = 0; i < map->len; i++) {
+        map->red[i] = data.colors[i][0];
+        map->green[i] = data.colors[i][1];
+        map->blue[i] = data.colors[i][2];
+        if (map->transp)
+            map->transp[i] = 0;
+    }
+    return 0;
 }
 static int fb_ioctl(int fd, unsigned req, void *arg) {
+    int e;
     switch (req) {
     case FBIOGET_VSCREENINFO:
-        req = FB_IOCTL(req, _IOR, struct fb_var_screeninfo);
-        break;
-    case FBIOPUT_VSCREENINFO:
-        req = FB_IOCTL(req, _IOWR, struct fb_var_screeninfo);
-        break;
+        req = REQUEST(req, _IOR, struct fb_var_screeninfo);
+        return neg(wasi_ext_ioctl(fd, req, arg));
     case FBIOGET_FSCREENINFO:
-        req = FB_IOCTL(req, _IOR, struct fb_fix_screeninfo);
-        break;
+        req = REQUEST(req, _IOR, struct fb_fix_screeninfo);
+        return neg(wasi_ext_ioctl(fd, req, arg));
+    case FBIOPUT_VSCREENINFO: /* a new mode has an empty picture */
+        fb_copy();
+        req = REQUEST(req, _IOWR_POSIX, struct fb_var_screeninfo);
+        e = wasi_ext_ioctl(fd, req, arg);
+        fb_copy();
+        return neg(e);
     case FBIOPAN_DISPLAY:
-        req = FB_IOCTL(req, _IOW, struct fb_var_screeninfo);
-        break;
-    case FBIOBLANK: { /* the argument is a number */
-        int blank = (int)(intptr_t)arg;
-        return neg(wasi_ext_ioctl(fd, FB_IOCTL(req, _IOW, int), &blank));
-    }
-    case FBIO_WAITFORVSYNC: {
-        int screen = 0;
         fb_copy();
-        return neg(wasi_ext_ioctl(fd, FB_IOCTL(req, _IOW, int), &screen));
-    }
-    default: /* there is no color map */
-        return fail(EINVAL);
-    }
-    int e = wasi_ext_ioctl(fd, req, arg);
-    if (!e && (req & 0xff) == (FBIOPAN_DISPLAY & 0xff))
+        req = REQUEST(req, _IOW, struct fb_var_screeninfo);
+        return neg(wasi_ext_ioctl(fd, req, arg));
+    case FBIOGETCMAP:
+    case FBIOPUTCMAP:
+        return fb_colors(fd, req, arg);
+    case FBIO_WAITFORVSYNC:
         fb_copy();
-    return neg(e);
+        return value_ioctl(fd, req, 0);
+    }
+    return value_ioctl(fd, req, arg); /* FBIOBLANK */
 }
 
 void *__real_mmap(void *, size_t, int, int, int, off_t);
@@ -789,38 +833,104 @@ void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd,
                   off_t offset) {
     if (flags & MAP_ANON || !(flags & MAP_SHARED) || !is_fb(fd))
         return __real_mmap(addr, len, prot, flags, fd, offset);
-    if (offset || flags & MAP_FIXED) {
+    if (offset < 0 || offset % 4096 || flags & MAP_FIXED) {
         fail(EINVAL);
         return MAP_FAILED;
     }
-    char *p = aligned_alloc(65536, (len + 65535) & ~65535UL);
-    if (!p)
-        return MAP_FAILED;
-    int e = syscall_ints("framebuffer_map", NULL, 0,
-                         "{\"address\":%u,\"length\":%u}", (unsigned)(size_t)p,
-                         (unsigned)len);
-    if (e) {
-        free(p);
-        fail(e);
+    if (!fb_memory) {
+        size_t length = offset + len;
+        struct fb_fix_screeninfo info;
+        if (!fb_ioctl(fd, FBIOGET_FSCREENINFO, &info) && info.smem_len > length)
+            length = info.smem_len; /* for other mappings */
+        char *p = aligned_alloc(65536, (length + 65535) & ~65535UL);
+        if (!p)
+            return MAP_FAILED;
+        int e = syscall_ints("framebuffer_map", NULL, 0,
+                             "{\"address\":%u,\"length\":%u}",
+                             (unsigned)(size_t)p, (unsigned)length);
+        if (e) {
+            free(p);
+            fail(e);
+            return MAP_FAILED;
+        }
+        fb_length = length;
+        fb_memory = p;
+    } else if (offset + len > fb_length) {
+        fail(EBUSY); /* the first mapping is from a smaller mode */
         return MAP_FAILED;
     }
-    fb_length = len;
-    return fb_memory = p;
+    fb_mappings++;
+    return fb_memory + offset;
+}
+static int in_fb(void *addr) {
+    return fb_memory && (char *)addr >= fb_memory &&
+           (char *)addr < fb_memory + fb_length;
 }
 int __wrap_munmap(void *addr, size_t len) {
-    if (!addr || addr != fb_memory)
+    if (!in_fb(addr))
         return __real_munmap(addr, len);
+    fb_copy();
+    if (--fb_mappings)
+        return 0;
     syscall_ints("framebuffer_unmap", NULL, 0, "{}");
+    free(fb_memory);
     fb_memory = NULL;
-    free(addr);
     return 0;
 }
 int msync(void *addr, size_t len, int flags) {
-    if (!fb_memory || (char *)addr < fb_memory ||
-        (char *)addr >= fb_memory + fb_length)
+    if (!in_fb(addr))
         return fail(ENOSYS); /* mappings of files are copies */
     fb_copy();
     return 0;
+}
+
+/* The result is the size of the data, like in Linux */
+static int event_ioctl(int fd, unsigned req, void *arg) {
+    unsigned number = req & 0xff, size = req >> 16 & 0x3fff;
+    if (number == (EVIOCGRAB & 0xff)) {
+        int value = arg != NULL; /* a number */
+        return neg(wasi_ext_ioctl(fd, req, &value));
+    }
+    if (neg(wasi_ext_ioctl(fd, req, arg)))
+        return -1;
+    if (number == (EVIOCGNAME(0) & 0xff)) {
+        size_t length = strnlen(arg, size) + 1;
+        return length < size ? length : size;
+    }
+    return number >= (EVIOCGPROP(0) & 0xff) && number < 0x40 ? size : 0;
+}
+
+static int console_ioctl(int fd, unsigned req, void *arg) {
+    int value = 0;
+    switch (req) {
+    case KDGKBMODE:
+    case KDGETMODE:
+    case VT_OPENQRY:
+        return neg(wasi_ext_ioctl(fd, REQUEST(req, _IOR, int), arg));
+    case KDGKBTYPE:
+    case KDGETLED:
+    case KDGKBLED:
+        if (neg(wasi_ext_ioctl(fd, REQUEST(req, _IOR, int), &value)))
+            return -1;
+        *(char *)arg = value;
+        return 0;
+    case KDGKBENT:
+        req = REQUEST(req, _IOWR_POSIX, struct kbentry);
+        return neg(wasi_ext_ioctl(fd, req, arg));
+    case KDSKBENT:
+        req = REQUEST(req, _IOW, struct kbentry);
+        return neg(wasi_ext_ioctl(fd, req, arg));
+    case VT_GETMODE:
+        req = REQUEST(req, _IOR, struct vt_mode);
+        return neg(wasi_ext_ioctl(fd, req, arg));
+    case VT_SETMODE:
+        req = REQUEST(req, _IOW, struct vt_mode);
+        return neg(wasi_ext_ioctl(fd, req, arg));
+    case VT_GETSTATE:
+        req = REQUEST(req, _IOR, struct vt_stat);
+        return neg(wasi_ext_ioctl(fd, req, arg));
+    }
+    return value_ioctl(fd, req, arg);
 }
 
 int ioctl(int fd, int req, ...) {
@@ -870,6 +980,13 @@ int ioctl(int fd, int req, ...) {
     case FBIO_WAITFORVSYNC:
         return is_fb(fd) ? fb_ioctl(fd, req, arg) : fail(ENOTTY);
     }
+    switch ((unsigned)req >> 8) {
+    case 0x4b:
+    case 0x56:
+        return tty_check(fd) ? -1 : console_ioctl(fd, req, arg);
+    }
+    if (((unsigned)req >> 8 & 0xff) == 0x45 && (unsigned)req >> 30)
+        return is_device(fd) ? event_ioctl(fd, req, arg) : fail(ENOTTY);
     return fail(ENOTTY);
 }
 int tcflush(int fd, int q) { return 0; }

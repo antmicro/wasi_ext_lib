@@ -9,6 +9,7 @@ It implements functions that `wasi-libc` does not have with extended syscalls:
 - terminals: `tcgetattr`, `tcsetattr`, `tcsetpgrp`, `openpty`, `login_tty`
 - Unix sockets of type `SOCK_STREAM`: `socketpair`, `bind`, `connect`, `sendmsg` with descriptors
 - framebuffer: `mmap`, `msync` and `ioctl` of `/dev/fb0`
+- keyboard and mouse: `/dev/input/event*`, `/dev/input/mice` and the Linux console in raw mode
 - files and mounts: `mkfifo`, `mkstemp`, `statfs`, `mount`, `getmntent`
 
 ## Usage
@@ -56,11 +57,22 @@ Programs with threads have a shared memory with a limit of 1 GiB. Use `-Wl,--max
 ## Framebuffer
 
 If the page provides a canvas, programs can draw in `/dev/fb0` with `write` or `mmap`, and use the requests from `linux/fb.h`.
-There is one mode, 32 bits per pixel, without a color map.
+Programs can set the resolution, up to the size of the canvas, 8 bits per pixel with a color map, 16 or 32 bits per pixel, and a virtual height of two screens.
 
 A mapping needs no changes in the program: its picture gets to the screen when the program calls the kernel, waits, or at the start of its functions, at most once for each refresh of the screen.
+Pictures of other programs get to the mapping at the same time.
 `msync`, `FBIOPAN_DISPLAY` and `FBIO_WAITFORVSYNC` copy it immediately.
-A process can have one mapping of the framebuffer. It does not see what other processes draw later.
+All mappings in a process share one buffer. After a change to a bigger mode, unmap all of them before the next `mmap`.
+
+## Keyboard and mouse
+
+If the page provides an element for input, there are:
+
+- `/dev/input/event0` (keyboard) and `/dev/input/event1` (mouse), with the requests from `linux/input.h`
+- `/dev/input/mice`, a PS/2 mouse, also with the wheel
+- `/dev/tty0` and `/dev/tty1`: the Linux console with the requests from `linux/kd.h` and `linux/vt.h`. It gives characters or, in raw modes, codes of keys. It does not show text.
+
+The time of an event is from `CLOCK_REALTIME`.
 
 ## Differences from POSIX
 
