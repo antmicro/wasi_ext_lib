@@ -54,6 +54,24 @@ extern int __real_fcntl(int, int, ...);
 extern _Noreturn void __real__exit(int);
 int __syscall(const char *, char *, uint8_t *, size_t);
 
+/* Programs with threads: a thread holds the lock also in the "child" of
+ * vfork(), because that changes the descriptors of the process */
+#ifdef _REENTRANT
+#include <pthread.h>
+static pthread_mutex_t mutex;
+__attribute__((constructor(101))) static void init_mutex(void) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&mutex, &a);
+}
+#define LOCK() pthread_mutex_lock(&mutex)
+#define UNLOCK() pthread_mutex_unlock(&mutex)
+#else
+#define LOCK() (void)0
+#define UNLOCK() (void)0
+#endif
+
 static int fail(int e) {
     errno = e;
     return -1;
@@ -106,8 +124,8 @@ struct frame {
     int session; /* the "child" called setsid() */
     int tty;     /* tcsetpgrp() of the "child": descriptor or -1 */
 };
-static struct frame frames[4];
-static int depth, last_pid;
+static _Thread_local struct frame frames[4];
+static _Thread_local int depth, last_pid;
 static struct sigaction handlers[_NSIG];
 static void signals_init(void);
 static unsigned handler_mask(int ignored);
@@ -123,13 +141,16 @@ static sigset_t blocked, pending;
 static void signals_init(void);
 static void add_child(int pid, int status) {
     struct child *c = malloc(sizeof *c);
+    LOCK();
     *c = (struct child){children, pid, status};
     children = c;
+    UNLOCK();
 }
 
 jmp_buf *wasi_posix_vfork_enter(void) {
     if (depth == 4)
         abort();
+    LOCK();
     signals_init();
     struct frame *f = &frames[depth++];
     f->n = 0;
@@ -192,6 +213,7 @@ static _Noreturn void leave(int pid) {
     }
     memcpy(handlers, f->sig, sizeof handlers);
     last_pid = pid;
+    UNLOCK();
     longjmp(f->jb, 1);
 }
 
@@ -229,15 +251,18 @@ static pid_t kernel_wait(pid_t pid, int *status, int opt) {
 }
 pid_t waitpid(pid_t pid, int *status, int opt) {
     int st = 0;
+    LOCK();
     for (struct child **p = &children, *c; (c = *p); p = &c->next)
         if (pid <= 0 || c->pid == pid) {
             int r = c->pid;
             if (status)
                 *status = c->status;
             *p = c->next;
+            UNLOCK();
             free(c);
             return r;
         }
+    UNLOCK();
     pid_t r;
     while ((r = kernel_wait(pid, &st, opt)) < 0 && errno == EINTR)
         if (interrupted() & NO_RESTART)
@@ -448,26 +473,46 @@ static int my_pid = -1;
  * can not return from this function. It calls child(arg) instead, and exits
  * when that function returns. Data on the stack of the parent is in the memory,
  * so pointers to it are valid in the child. */
+#ifdef _REENTRANT
+#define TLS_BASE __builtin_wasm_tls_base()
+#define SET_TLS_BASE                                                           \
+    "local.get 1\n"                                                            \
+    "i32.load 8\n"                                                             \
+    "global.set __tls_base\n"
+__asm__(".globaltype __tls_base, i32\n");
+#else
+#define TLS_BASE NULL
+#define SET_TLS_BASE
+#endif
 struct fork_state {
     _Alignas(16) void (*child)(void *);
     void *arg;
+    void *tls; /* data of the thread that calls fork() */
 };
 
 pid_t wasi_posix_fork(void (*child)(void *), void *arg) {
-    struct fork_state s = {child, arg};
+    struct fork_state s = {child, arg, TLS_BASE};
     int pid;
     if (depth)
         return fail(ENOSYS); /* not in the "child" of vfork() */
     signals_init();
+    LOCK();
     int e = syscall_ints("fork", &pid, sizeof pid, "{\"arg\":%d}",
                          (int)(intptr_t)&s);
+    UNLOCK();
     return e ? fail(e) : pid;
+}
+/* fork.c replaces the weak functions */
+__attribute__((weak)) void wasi_posix_call_child(void (*child)(void *),
+                                                 void *arg) {
+    child(arg);
 }
 __attribute__((used)) static void fork_child(int pid, struct fork_state *s) {
     my_pid = pid;
     children = NULL;
     pending = 0;
-    s->child(s->arg);
+    UNLOCK();
+    wasi_posix_call_child(s->child, s->arg);
     exit(0);
 }
 /* The kernel starts the child here. The stack continues below the state in the
@@ -480,13 +525,12 @@ __asm__(".globaltype __stack_pointer, i32\n"
         "wasi_fork_start:\n"
         ".functype wasi_fork_start (i32, i32) -> ()\n"
         "local.get 1\n"
-        "global.set __stack_pointer\n"
+        "global.set __stack_pointer\n" SET_TLS_BASE
         "local.get 0\n"
         "local.get 1\n"
         "call fork_child\n"
         "end_function\n");
-/* A child that returns from fork() is impossible, see wasi_posix_fork() */
-pid_t fork(void) { return fail(ENOSYS); }
+__attribute__((weak)) pid_t fork(void) { return fail(ENOSYS); }
 
 /* ---- descriptors ---- */
 int __wrap_open(const char *path, int flags, ...) {
@@ -522,10 +566,10 @@ int dup2(int from, int to) {
 static int dup_min(int fd, int min, int cloexec) {
     if (!fd_open(fd))
         return fail(EBADF);
+    LOCK(); /* two threads must not get the same descriptor */
     int to = free_fd(min);
-    if (to < 0)
-        return fail(EMFILE);
-    int e = __wasi_fd_renumber(fd, to);
+    int e = to < 0 ? EMFILE : __wasi_fd_renumber(fd, to);
+    UNLOCK();
     if (e)
         return fail(e);
     if (cloexec)
@@ -559,7 +603,8 @@ int pipe(int p[2]) {
     static int n;
     char path[64];
     int one = 1, e;
-    snprintf(path, sizeof path, "/dev/pipe-%d-%d", getpid(), n++);
+    snprintf(path, sizeof path, "/dev/pipe-%d-%d", getpid(),
+             __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED));
     if ((e = wasi_ext_mknod(path, -1)))
         return fail(e);
     p[0] = __wrap_open(path, O_RDONLY);
@@ -823,10 +868,23 @@ int login_tty(int fd) {
         close(fd);
     return 0;
 }
-/* The child can not return from here, see wasi_posix_fork() */
 pid_t forkpty(int *master, char *name, const struct termios *t,
               const struct winsize *w) {
-    return fail(ENOSYS);
+    int slave;
+    if (openpty(master, &slave, name, t, w))
+        return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(*master);
+        login_tty(slave);
+        return 0;
+    }
+    int e = errno;
+    close(slave);
+    if (pid < 0)
+        close(*master);
+    errno = e;
+    return pid;
 }
 
 /* ---- signals ----
@@ -886,6 +944,14 @@ static void default_action(int s) {
     wasi_ext_kill(getpid(), s);
     __real__exit(128 + s); /* init: the kernel does not stop it */
 }
+__attribute__((weak)) void wasi_posix_call_handler(const struct sigaction *a,
+                                                   int s) {
+    if (a->sa_flags & SA_SIGINFO) {
+        siginfo_t i = {.si_signo = s};
+        a->sa_sigaction(s, &i, NULL);
+    } else
+        a->sa_handler(s);
+}
 static int run_handlers(void) {
     int result = 0;
     if (depth)
@@ -893,7 +959,9 @@ static int run_handlers(void) {
     for (int s = 1; s < _NSIG; s++) {
         if (!(pending & ~blocked & SIGBIT(s)))
             continue;
-        pending &= ~SIGBIT(s);
+        if (!(__atomic_fetch_and(&pending, ~SIGBIT(s), __ATOMIC_SEQ_CST) &
+              SIGBIT(s)))
+            continue; /* another thread handles it */
         struct sigaction a = handlers[s];
         if (a.sa_handler == SIG_IGN)
             continue;
@@ -905,11 +973,7 @@ static int run_handlers(void) {
             signal(s, SIG_DFL);
         sigset_t saved = blocked;
         blocked |= a.sa_mask | (a.sa_flags & SA_NODEFER ? 0 : SIGBIT(s));
-        if (a.sa_flags & SA_SIGINFO) {
-            siginfo_t i = {.si_signo = s};
-            a.sa_sigaction(s, &i, NULL);
-        } else
-            a.sa_handler(s);
+        wasi_posix_call_handler(&a, s);
         blocked = saved;
         result |= a.sa_flags & SA_RESTART ? HANDLED : HANDLED | NO_RESTART;
     }
@@ -919,7 +983,7 @@ static void take_signals(int wait) {
     unsigned m = 0;
     syscall_ints("take_signals", (int *)&m, sizeof m, "{\"wait\":%s}",
                  wait ? "true" : "false");
-    pending |= m >> 1;
+    __atomic_fetch_or(&pending, m >> 1, __ATOMIC_SEQ_CST);
 }
 static int interrupted(void) {
     take_signals(0);
@@ -971,7 +1035,7 @@ int raise(int s) {
             default_action(s);
         return 0;
     }
-    pending |= SIGBIT(s);
+    __atomic_fetch_or(&pending, SIGBIT(s), __ATOMIC_SEQ_CST);
     run_handlers();
     return 0;
 }
@@ -1058,7 +1122,7 @@ int sigtimedwait(const sigset_t *set, siginfo_t *info,
         take_signals(0);
         for (int s = 1; s < _NSIG; s++)
             if (pending & *set & SIGBIT(s)) {
-                pending &= ~SIGBIT(s);
+                __atomic_fetch_and(&pending, ~SIGBIT(s), __ATOMIC_SEQ_CST);
                 if (info)
                     *info = (siginfo_t){.si_signo = s};
                 return s;
@@ -1483,10 +1547,11 @@ int getpriority(int which, unsigned who) { return 0; }
 int setpriority(int which, unsigned who, int priority) {
     return priority ? fail(EPERM) : 0;
 }
-/* There are no threads. */
+#ifndef _REENTRANT
 void flockfile(FILE *f) {}
 int ftrylockfile(FILE *f) { return 0; }
 void funlockfile(FILE *f) {}
+#endif
 
 char *getlogin(void) {
     struct passwd *p = getpwuid(getuid());
@@ -1775,10 +1840,13 @@ static struct {
 FILE *popen(const char *cmd, const char *mode) {
     int w = mode[0] == 'w'; /* the end of the pipe for the caller */
     int p[2], i = 0;
+    LOCK();
     while (i < 8 && popened[i].f)
         i++;
-    if (i == 8 || pipe(p))
+    if (i == 8 || pipe(p)) {
+        UNLOCK();
         return NULL;
+    }
     fflush(NULL);
     pid_t pid = vfork();
     if (!pid) {
@@ -1791,7 +1859,9 @@ FILE *popen(const char *cmd, const char *mode) {
     __wrap_close(p[!w]);
     set_cloexec(p[w], 1);
     popened[i].pid = pid;
-    return popened[i].f = fdopen(p[w], w ? "w" : "r");
+    FILE *f = popened[i].f = fdopen(p[w], w ? "w" : "r");
+    UNLOCK();
+    return f;
 }
 int pclose(FILE *f) {
     for (int i = 0; i < 8; i++)

@@ -1,0 +1,40 @@
+#!/bin/sh
+# Copyright (c) 2026 Antmicro <www.antmicro.com>
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# clang with the configuration of wasi_posix:
+#   wasi-posix-cc [--fork] [-pthread] arguments of clang...
+# --fork: the program can call fork(). A linked program is converted with
+# wasm-opt. Objects have to be compiled with this option also.
+# Environment: WASI_SDK_PATH, WASM_OPT (wasm-opt), WASM_OPT_FLAGS (-O2)
+set -e
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+fork= threads= link=1 out=a.out previous=
+for arg; do
+	shift
+	[ "$previous" = -o ] && out=$arg
+	previous=$arg
+	case $arg in
+	--fork) fork=-fork; continue ;;
+	-pthread) threads=-threads ;;
+	-o?*) out=${arg#-o} ;;
+	-c | -E | -S | -M | -MM | -fsyntax-only | -print-* | --print-* | --version | -v | --help) link= ;;
+	esac
+	set -- "$@" "$arg"
+done
+
+variant=$threads$fork
+"${WASI_SDK_PATH:?}/bin/clang" --target=wasm32-wasip1$threads \
+	--config="$dir/wasi_posix$(echo "$variant" | tr - _).cfg" "$@"
+[ "$fork" ] && [ "$link" ] && [ -f "$out" ] || exit 0
+
+# The passes of WASM_OPT_FLAGS must not run before the conversion: functions
+# that contain fork() after inlining would not be converted
+"${WASM_OPT:-wasm-opt}" ${threads:+--enable-threads} --enable-exception-handling \
+	--enable-reference-types --enable-bulk-memory --enable-sign-ext \
+	--enable-mutable-globals --enable-nontrapping-float-to-int --enable-multivalue \
+	--asyncify --pass-arg=asyncify-imports@none.none ${WASM_OPT_FLAGS--O2} \
+	--translate-to-exnref "$out" -o "$out.tmp"
+chmod +x "$out.tmp"
+mv "$out.tmp" "$out"
