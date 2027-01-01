@@ -15,6 +15,7 @@ int mkstemps(char *, int);
 char *mkdtemp(char *);
 char *mktemp(char *);
 int system(const char *);
+int getloadavg(double[], int);
 int posix_openpt(int);
 int getpt(void);
 int grantpt(int);

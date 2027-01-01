@@ -20,8 +20,8 @@
 #include <linux/kd.h>
 #include <linux/vt.h>
 #include <mntent.h>
-#include <netdb.h>
 #include <net/if.h>
+#include <netdb.h>
 #include <poll.h>
 #include <pty.h>
 #include <pwd.h>
@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -121,6 +122,7 @@ __attribute__((constructor(101))) static void move_root(void) {
 /* ---- vfork ---- */
 struct saved_fd {
     int fd, copy, cloexec;
+    int is_closed; /* the descriptor is still open for other threads */
 };
 struct frame {
     jmp_buf jb;
@@ -179,34 +181,53 @@ static int is_copy(int fd) {
                 return 1;
     return 0;
 }
+static struct saved_fd *find_saved(int fd) {
+    struct frame *f = &frames[depth - 1];
+    for (int i = 0; i < f->n; i++)
+        if (f->fds[i].fd == fd)
+            return &f->fds[i];
+    return NULL;
+}
+static struct saved_fd *add_saved(int fd) {
+    struct frame *f = &frames[depth - 1];
+    f->fds = realloc(f->fds, (f->n + 1) * sizeof *f->fds);
+    f->fds[f->n] = (struct saved_fd){fd, -1, 0, 0};
+    return &f->fds[f->n++];
+}
 /* call before the "child" changes fd */
 static void save_fd(int fd) {
     if (!depth || fd < 0)
         return;
-    struct frame *f = &frames[depth - 1];
-    for (int i = 0; i < f->n; i++)
-        if (f->fds[i].fd == fd)
-            return;
-    struct saved_fd s = {fd, -1, 0};
+    struct saved_fd *s = find_saved(fd);
+    if (s && !s->is_closed)
+        return;
+    if (!s)
+        s = add_saved(fd);
     if (fd_open(fd)) {
-        s.cloexec = get_cloexec(fd);
-        s.copy = free_fd(SAVE_FD_MIN);
-        __wasi_fd_renumber(fd, s.copy);
-        set_cloexec(s.copy, 1);
+        if (!s->is_closed)
+            s->cloexec = get_cloexec(fd);
+        s->copy = free_fd(SAVE_FD_MIN);
+        __wasi_fd_renumber(fd, s->copy);
+        set_cloexec(s->copy, 1);
     }
-    f->fds = realloc(f->fds, (f->n + 1) * sizeof s);
-    f->fds[f->n++] = s;
+    s->is_closed = 0;
+}
+/* Programs close all descriptors before exec(), but other threads use them at
+ * the same time. So they stay open, and the new program does not get them.
+ * Returns 0 if that is not possible. */
+static int close_for_program(int fd) {
+    if (!depth || fd < 3 || !fd_open(fd) || find_saved(fd))
+        return 0;
+    struct saved_fd *s = add_saved(fd);
+    s->cloexec = get_cloexec(fd);
+    s->is_closed = 1;
+    set_cloexec(fd, 1);
+    return 1;
 }
 /* call after the "child" got a new fd */
 static int new_fd(int fd) {
-    if (depth && fd >= 0) {
-        struct frame *f = &frames[depth - 1];
-        for (int i = 0; i < f->n; i++)
-            if (f->fds[i].fd == fd)
-                return fd;
-        f->fds = realloc(f->fds, (f->n + 1) * sizeof *f->fds);
-        f->fds[f->n++] = (struct saved_fd){fd, -1, 0};
-    }
+    if (depth && fd >= 0 && !find_saved(fd))
+        add_saved(fd);
     return fd;
 }
 
@@ -214,7 +235,9 @@ static _Noreturn void leave(int pid) {
     struct frame *f = &frames[--depth];
     for (int i = f->n - 1; i >= 0; i--) {
         struct saved_fd *s = &f->fds[i];
-        if (s->copy >= 0) {
+        if (s->is_closed)
+            set_cloexec(s->fd, s->cloexec);
+        else if (s->copy >= 0) {
             __wasi_fd_renumber(s->copy, s->fd);
             set_cloexec(s->fd, s->cloexec);
             __real_close(s->copy);
@@ -365,11 +388,15 @@ static int spawn_program(const char *path, char *const argv[],
     if (!r)
         return -ENOMEM;
 
+    /* Programs without this library find the root directory only at fd 3. It
+     * must not change in this process, because other threads can use it. */
+    struct Redirect root = {{.fd_src = ROOT_FD}, 3, DUPLICATE};
+    int needs_root = (!fd_open(3) || get_cloexec(3)) && fd_open(ROOT_FD);
     fprintf(r,
             "{\"clear_env\":true,\"background\":%s,\"exec\":%s,"
-            "\"ignored_signals\":%u,\"redirects_ptr\":0,\"n_redirects\":0",
+            "\"ignored_signals\":%u,\"redirects_ptr\":%lu,\"n_redirects\":%d",
             background ? "true" : "false", background ? "false" : "true",
-            handler_mask(1));
+            handler_mask(1), (unsigned long)&root, needs_root);
     if (f && f->pgid >= 0) /* the program must not start in a wrong group */
         fprintf(r, ",\"pgid\":%d,\"session\":%s,\"foreground\":%s",
                 pgrp_in(f->pgid), f->session ? "true" : "false",
@@ -424,12 +451,6 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
     if (!is_executable(path))
         return fail(ENOEXEC);
     fflush(NULL);
-    /* programs without this library find the root directory only at fd 3 */
-    if (!fd_open(3) || get_cloexec(3)) {
-        save_fd(3);
-        __wasi_fd_renumber(ROOT_FD, 3);
-        set_cloexec(3, 0);
-    }
     int pid = -1;
     /* exec without vfork: the kernel ends this process together with the new
      * one */
@@ -509,8 +530,8 @@ struct fork_state {
 /* The kernel copies the memory while other threads run. The copy of the heap is
  * only good if no thread changes it at this time. */
 #ifdef _REENTRANT
-static int allocating;  /* number of threads in functions of the heap */
-static void *copying;   /* TLS_BASE of the thread that waits for the copy */
+static int allocating; /* number of threads in functions of the heap */
+static void *copying;  /* TLS_BASE of the thread that waits for the copy */
 static void enter_heap(void) {
     for (;;) {
         __atomic_add_fetch(&allocating, 1, __ATOMIC_SEQ_CST);
@@ -530,7 +551,9 @@ static void start_copy(void) {
     while (__atomic_load_n(&allocating, __ATOMIC_SEQ_CST))
         __wasi_sched_yield();
 }
-static void end_copy(void) { __atomic_store_n(&copying, NULL, __ATOMIC_SEQ_CST); }
+static void end_copy(void) {
+    __atomic_store_n(&copying, NULL, __ATOMIC_SEQ_CST);
+}
 
 #define HEAP_FUNCTION(type, name, parameters, arguments)                       \
     type __real_##name parameters;                                             \
@@ -558,8 +581,8 @@ void __wrap_free(void *p) {
 #endif
 
 #ifdef WASI_POSIX_DYNAMIC
-/* See dl.c: no other thread is in dlopen() or dlclose() during the copy, because
- * the child could not use them */
+/* See dl.c: no other thread is in dlopen() or dlclose() during the copy,
+ * because the child could not use them */
 void __dl_lock(void);
 void __dl_unlock(void);
 #else
@@ -608,8 +631,7 @@ __asm__(".globaltype __stack_pointer, i32\n"
         "wasi_fork_start:\n"
         ".functype wasi_fork_start (i32, i32) -> ()\n"
         "local.get 1\n"
-        "global.set __stack_pointer\n" SET_TLS_BASE
-        "local.get 0\n"
+        "global.set __stack_pointer\n" SET_TLS_BASE "local.get 0\n"
         "local.get 1\n"
         "call fork_child\n"
         "end_function\n");
@@ -617,8 +639,8 @@ __attribute__((weak)) pid_t fork(void) { return fail(ENOSYS); }
 
 /* ---- locks ---- */
 #ifdef WASI_POSIX_DYNAMIC
-/* Load libraries that a different thread has opened and remove those that it has
- * closed, before this thread can call a function in them, see dl.c */
+/* Load libraries that a different thread has opened and remove those that it
+ * has closed, before this thread can call a function in them, see dl.c */
 extern int __dl_state[4];
 void __dl_check(void) {
     static _Thread_local int libraries;
@@ -635,7 +657,8 @@ void __dl_check(void) {
 /* The kernel does not see that a thread waits for a lock, and would count the
  * time as CPU time. Other kernels ignore these requests. They must not use
  * malloc(), because it also has a lock. */
-#define REQUEST(name) "!{\"command\":\"" name "\",\"buf_len\":0,\"buf_ptr\":\"0x0\"}"
+#define REQUEST(name)                                                          \
+    "!{\"command\":\"" name "\",\"buf_len\":0,\"buf_ptr\":\"0x0\"}"
 static void set_waiting(int is_waiting) {
     uint8_t out;
     size_t n;
@@ -656,7 +679,8 @@ int __wrap___wasilibc_futex_wait(volatile void *p, int op, int value,
     return r;
 }
 void __real___wait(volatile int *, volatile int *, int, int);
-void __wrap___wait(volatile int *p, volatile int *waiters, int value, int priv) {
+void __wrap___wait(volatile int *p, volatile int *waiters, int value,
+                   int priv) {
     /* Most locks are free again after a short time */
     for (int i = 0; i < 100; i++)
         if (__atomic_load_n(p, __ATOMIC_SEQ_CST) != value) {
@@ -670,6 +694,32 @@ void __wrap___wait(volatile int *p, volatile int *waiters, int value, int priv) 
 #endif
 
 /* ---- descriptors ---- */
+__wasi_errno_t __real___wasi_path_open(__wasi_fd_t, __wasi_lookupflags_t,
+                                       const char *, __wasi_oflags_t,
+                                       __wasi_rights_t, __wasi_rights_t,
+                                       __wasi_fdflags_t, __wasi_fd_t *);
+/* fopen() also calls it */
+__wasi_errno_t
+__wrap___wasi_path_open(__wasi_fd_t dir, __wasi_lookupflags_t lookup,
+                        const char *path, __wasi_oflags_t flags,
+                        __wasi_rights_t rights, __wasi_rights_t inheriting,
+                        __wasi_fdflags_t fd_flags, __wasi_fd_t *fd) {
+    /* This file of the kernel has a different format than in Linux */
+    static const char name[] = "/mountinfo";
+    const char *root = path + (path[0] == '/');
+    size_t size = strlen(root), name_size = sizeof name - 1;
+    if (size > 5 + name_size && size < 64 && !memcmp(root, "proc/", 5) &&
+        !strcmp(root + size - name_size, name)) {
+        char linux_path[80];
+        snprintf(linux_path, sizeof linux_path, "%.*s/linux_mountinfo",
+                 (int)(size - name_size), root);
+        if (!__real___wasi_path_open(ROOT_FD, lookup, linux_path, flags, rights,
+                                     inheriting, fd_flags, fd))
+            return 0;
+    }
+    return __real___wasi_path_open(dir, lookup, path, flags, rights, inheriting,
+                                   fd_flags, fd);
+}
 static int is_session_leader; /* since setsid() */
 int __wrap_open(const char *path, int flags, ...) {
     /* Old programs use the numbers 0, 1 and 2, these constants are different in
@@ -704,6 +754,10 @@ int __wrap_open(const char *path, int flags, ...) {
 }
 int __wrap_close(int fd) {
     if (fd == ROOT_FD || is_copy(fd)) /* programs close all before exec() */
+        return fail(EBADF);
+    if (close_for_program(fd))
+        return 0;
+    if (depth && find_saved(fd) && find_saved(fd)->is_closed)
         return fail(EBADF);
     save_fd(fd);
     return __real_close(fd);
@@ -914,10 +968,9 @@ static void fb_copy(void) {
 static int is_fb(int fd) {
     struct fb_fix_screeninfo info;
     return is_device(fd) &&
-           !wasi_ext_ioctl(fd,
-                           REQUEST(FBIOGET_FSCREENINFO, _IOR,
-                                   struct fb_fix_screeninfo),
-                           &info);
+           !wasi_ext_ioctl(
+               fd, REQUEST(FBIOGET_FSCREENINFO, _IOR, struct fb_fix_screeninfo),
+               &info);
 }
 /* The kernel gets the first color, the number of colors and the colors */
 #define FB_COLORS 256
@@ -1508,6 +1561,50 @@ int sigtimedwait(const sigset_t *set, siginfo_t *info,
                                   &n); /* EINTR: look at the signals */
     }
 }
+struct __clockid {
+    __wasi_clockid_t id;
+};
+const struct __clockid _CLOCK_PROCESS_CPUTIME_ID = {
+    __WASI_CLOCKID_PROCESS_CPUTIME_ID};
+const struct __clockid _CLOCK_THREAD_CPUTIME_ID = {
+    __WASI_CLOCKID_THREAD_CPUTIME_ID};
+/* The one of wasi-libc fails with ENOTSUP if there is a signal */
+int clock_nanosleep(clockid_t clock, int flags, const struct timespec *t,
+                    struct timespec *left) {
+    struct timespec now, end = *t;
+    if (t->tv_sec < 0 || t->tv_nsec < 0 || t->tv_nsec >= 1000000000)
+        return EINVAL;
+    if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC)
+        return ENOTSUP;
+    if (!(flags & TIMER_ABSTIME)) {
+        clock = CLOCK_MONOTONIC;
+        clock_gettime(clock, &now);
+        end.tv_sec += now.tv_sec;
+        end.tv_nsec += now.tv_nsec;
+    }
+    for (;;) {
+        clock_gettime(clock, &now);
+        long long ns = (end.tv_sec - now.tv_sec) * 1000000000LL + end.tv_nsec -
+                       now.tv_nsec;
+        if (ns <= 0)
+            return 0;
+        __wasi_subscription_t in = {
+            .u = {.tag = __WASI_EVENTTYPE_CLOCK,
+                  .u.clock = {.id = __WASI_CLOCKID_MONOTONIC, .timeout = ns}}};
+        __wasi_event_t out;
+        __wasi_size_t n;
+        if (__wasi_poll_oneoff(&in, &out, 1, &n) == EINTR) {
+            clock_gettime(clock, &now);
+            ns = (end.tv_sec - now.tv_sec) * 1000000000LL + end.tv_nsec -
+                 now.tv_nsec;
+            if (ns < 0)
+                ns = 0;
+            if (left && !(flags & TIMER_ABSTIME))
+                *left = (struct timespec){ns / 1000000000, ns % 1000000000};
+            return EINTR;
+        }
+    }
+}
 int sigwaitinfo(const sigset_t *set, siginfo_t *info) {
     return sigtimedwait(set, info, NULL);
 }
@@ -1918,6 +2015,16 @@ int sysinfo(struct sysinfo *s) {
     s->procs = procs;
     return 0;
 }
+int getloadavg(double load[], int n) {
+    double all[3];
+    if (n < 0 || proc_scan("/proc/loadavg", "%lf %lf %lf", &all[0], &all[1],
+                           &all[2]) < 3)
+        return -1;
+    if (n > 3)
+        n = 3;
+    memcpy(load, all, n * sizeof *load);
+    return n;
+}
 int getrlimit(int r, struct rlimit *l) {
     l->rlim_cur = l->rlim_max = r == RLIMIT_NOFILE ? MAX_FD : RLIM_INFINITY;
     return 0;
@@ -2077,10 +2184,9 @@ void *shmat(int id, const void *address, int flags) {
     if (!p)
         return (void *)-1;
     int r[2];
-    int e = syscall_ints("shmat", r, sizeof r,
-                         "{\"id\":%d,\"address\":%u,\"isReadOnly\":%s}", id,
-                         (unsigned)(uintptr_t)p,
-                         flags & SHM_RDONLY ? "true" : "false");
+    int e = syscall_ints(
+        "shmat", r, sizeof r, "{\"id\":%d,\"address\":%u,\"isReadOnly\":%s}",
+        id, (unsigned)(uintptr_t)p, flags & SHM_RDONLY ? "true" : "false");
     if (e) {
         free(p);
         fail(e);
@@ -2177,7 +2283,7 @@ int pselect(int n, fd_set *restrict r, fd_set *restrict w, fd_set *restrict e,
     return result;
 }
 
-/* ---- sockets: only AF_UNIX and SOCK_STREAM, there is no network ---- */
+/* ---- sockets: only AF_UNIX, there is no network ---- */
 static int socket_call(const char *op, int fd, const char *member, int *out,
                        size_t size) {
     char args[2 * PATH_MAX];
@@ -2187,9 +2293,11 @@ static int socket_call(const char *op, int fd, const char *member, int *out,
 static int socket_type(int domain, int type) {
     if (domain != AF_UNIX)
         return EAFNOSUPPORT;
-    return (type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) == SOCK_STREAM
-               ? 0
-               : EPROTONOSUPPORT;
+    type &= ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+    return type == SOCK_STREAM || type == SOCK_SEQPACKET ? 0 : EPROTONOSUPPORT;
+}
+static int is_packet_type(int type) {
+    return (type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) == SOCK_SEQPACKET;
 }
 static int new_socket(int fd, int type) {
     if (type & SOCK_CLOEXEC)
@@ -2198,15 +2306,24 @@ static int new_socket(int fd, int type) {
         fcntl(fd, F_SETFL, O_NONBLOCK);
     return new_fd(fd);
 }
+/* Kernels before inotify have only SOCK_STREAM */
+static int create_sockets(const char *op, const char *packet_op, int type,
+                          int *out, size_t size) {
+    if (!is_packet_type(type))
+        return socket_call(op, -1, "", out, size);
+    return socket_call(packet_op, -1, "", out, size) ? EPROTONOSUPPORT : 0;
+}
 int socket(int domain, int type, int protocol) {
     int fd, e = socket_type(domain, type);
-    if (e || (e = socket_call("socket", -1, "", &fd, sizeof fd)))
+    if (e ||
+        (e = create_sockets("socket", "packet_socket", type, &fd, sizeof fd)))
         return fail(e);
     return new_socket(fd, type);
 }
 int socketpair(int domain, int type, int protocol, int fds[2]) {
     int e = socket_type(domain, type);
-    if (e || (e = socket_call("pair", -1, "", fds, 2 * sizeof *fds)))
+    if (e ||
+        (e = create_sockets("pair", "packet_pair", type, fds, 2 * sizeof *fds)))
         return fail(e);
     new_socket(fds[0], type);
     new_socket(fds[1], type);
@@ -2262,6 +2379,51 @@ int accept4(int fd, struct sockaddr *a, socklen_t *n, int flags) {
 int accept(int fd, struct sockaddr *a, socklen_t *n) {
     return accept4(fd, a, n, 0);
 }
+/* ---- inotify ---- */
+static int inotify_call(const char *op, const char *members, int *out) {
+    char args[2 * PATH_MAX];
+    snprintf(args, sizeof args, "{\"op\":\"%s\"%s}", op, members);
+    return __syscall("inotify", args, (uint8_t *)out, sizeof *out);
+}
+int inotify_init1(int flags) {
+    /* Older kernels end a program that uses it. They also do not have this
+     * file. */
+    struct stat st;
+    if (__real_stat("/proc/self/linux_mountinfo", &st))
+        return fail(ENOSYS);
+    int fd, e = flags & ~(IN_CLOEXEC | IN_NONBLOCK)
+                    ? EINVAL
+                    : inotify_call("init", "", &fd);
+    if (e)
+        return fail(e);
+    return new_socket(fd, (flags & IN_CLOEXEC ? SOCK_CLOEXEC : 0) |
+                              (flags & IN_NONBLOCK ? SOCK_NONBLOCK : 0));
+}
+int inotify_init(void) { return inotify_init1(0); }
+int inotify_add_watch(int fd, const char *path, uint32_t mask) {
+    char full_path[PATH_MAX], *members = NULL;
+    size_t size;
+    int watch, e;
+    if (absolute(path, full_path))
+        return -1;
+    FILE *m = open_memstream(&members, &size);
+    if (!m)
+        return fail(ENOMEM);
+    fprintf(m, ",\"fd\":%d,\"mask\":%u", fd, (unsigned)mask);
+    put_member(m, "path", full_path);
+    fclose(m);
+    e = inotify_call("add", members, &watch);
+    free(members);
+    return e ? fail(e) : watch;
+}
+int inotify_rm_watch(int fd, int watch) {
+    char members[48];
+    int out;
+    snprintf(members, sizeof members, ",\"fd\":%d,\"watch\":%d", fd, watch);
+    int e = inotify_call("remove", members, &out);
+    return e ? fail(e) : 0;
+}
+
 int shutdown(int fd, int how) {
     char member[16];
     snprintf(member, sizeof member, ",\"how\":%d", how);
@@ -2275,8 +2437,17 @@ int getsockopt(int fd, int level, int name, void *v, socklen_t *n) {
     if (!fd_open(fd))
         return fail(EBADF);
     memset(v, 0, *n); /* no error, user root */
-    if (level == SOL_SOCKET && name == SO_TYPE && *n >= sizeof(int))
-        *(int *)v = SOCK_STREAM;
+    if (level != SOL_SOCKET || *n < sizeof(int))
+        return 0;
+    if (name == SO_TYPE) {
+        /* There is no file type for SOCK_SEQPACKET, the kernel uses this one */
+        __wasi_fdstat_t s;
+        *(int *)v = !__wasi_fd_fdstat_get(fd, &s) &&
+                            s.fs_filetype == __WASI_FILETYPE_SOCKET_DGRAM
+                        ? SOCK_SEQPACKET
+                        : SOCK_STREAM;
+    } else if (name == SO_RCVBUF || name == SO_SNDBUF)
+        *(int *)v = 65536; /* capacity of a pipe in the kernel */
     return 0;
 }
 static int unnamed(int fd, struct sockaddr *a, socklen_t *n) {

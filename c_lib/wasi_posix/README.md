@@ -7,13 +7,14 @@ It implements functions that `wasi-libc` does not have with extended syscalls:
 - signals and timers: `sigaction`, `sigprocmask`, `kill`, `alarm`, `setitimer`
 - descriptors: `dup`, `dup2`, `pipe`, `fcntl`
 - terminals: `tcgetattr`, `tcsetattr`, `tcsetpgrp`, `openpty`, `login_tty`
-- Unix sockets of type `SOCK_STREAM`: `socketpair`, `bind`, `connect`, `sendmsg` with descriptors
+- Unix sockets of type `SOCK_STREAM` and `SOCK_SEQPACKET`: `socketpair`, `bind`, `connect`, `sendmsg` with descriptors
 - messages and version of the kernel: `klogctl`, `uname`
 - shared memory: `shmget`, `shmat`, `shmdt`, `shmctl`
 - framebuffer: `mmap`, `msync` and `ioctl` of `/dev/fb0`
 - keyboard and mouse: `/dev/input/event*`, `/dev/input/mice` and the Linux console in raw mode
 - `select` with the `fd_set` of Linux
-- files and mounts: `mkfifo`, `mkstemp`, `statfs`, `mount`, `getmntent`
+- files and mounts: `mkfifo`, `mkstemp`, `statfs`, `mount`, `getmntent`, `inotify_init1`
+- times: `CLOCK_THREAD_CPUTIME_ID`, `getloadavg`
 
 ## Usage
 
@@ -77,6 +78,7 @@ Programs can open more libraries with `dlopen`. Running threads get them also.
 - `dlclose` removes a library if no other library uses it and no thread has C++ objects with a destructor of it. Other threads release it at their next call of the kernel.
 - `RTLD_LOCAL` and `RTLD_NEXT` have no special effect.
 - The name of a library is its file name, `-soname` is ignored.
+- If there is no `libone.so.1`, `dlopen` looks for `libone.so`. `libc.so.6` is the library in `ld-jswasi.so`.
 - A thread loads the libraries of other threads when it calls a function or the kernel. A loop without calls must not wait for a pointer to a function of a new library.
 
 ## Framebuffer

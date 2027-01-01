@@ -276,6 +276,28 @@ static int open_library(const char *name, char *path, size_t size) {
     return -1;
 }
 
+/* Libraries have no version here: programs for Linux find libX11.so if they
+ * look for libX11.so.6. This returns 0 if the name has no version. */
+static int remove_version(char *name) {
+    char *end = name + strlen(name), *p = end;
+    while (p > name && ((p[-1] >= '0' && p[-1] <= '9') || p[-1] == '.'))
+        p--;
+    if (p == end || *p != '.' || p - name < 3 || memcmp(p - 3, ".so", 3))
+        return 0;
+    *p = 0;
+    return 1;
+}
+static int is_c_library(const char *name) {
+    static const char *const names[] = {"libc", "libm", "libdl", "libpthread",
+                                        "librt"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        size_t size = strlen(names[i]);
+        if (!strncmp(name, names[i], size) && !strcmp(name + size, ".so"))
+            return 1;
+    }
+    return 0;
+}
+
 static int load(const char *name) {
     const char *base = strrchr(name, '/') ? strrchr(name, '/') + 1 : name;
     int handle = dl_find(base);
@@ -285,6 +307,18 @@ static int load(const char *name) {
     char path[1024];
     struct stat s;
     int fd = open_library(name, path, sizeof path);
+    if (fd < 0) {
+        int error = errno;
+        char other[1024];
+        snprintf(other, sizeof other, "%s", name);
+        int has_version = remove_version(other);
+        char *slash = strrchr(other, '/');
+        if (is_c_library(slash ? slash + 1 : other))
+            return -2; /* as for dlopen(NULL) */
+        if (has_version && (handle = load(other)))
+            return handle;
+        errno = error;
+    }
     if (fd < 0 || fstat(fd, &s)) {
         fail(name, strerror(errno));
         if (fd >= 0)
@@ -339,7 +373,10 @@ void *dlopen(const char *name, int flags) {
     int handle;
     if (flags & RTLD_NOLOAD) {
         const char *slash = strrchr(name, '/');
-        if (!(handle = dl_find(slash ? slash + 1 : name)))
+        char other[1024];
+        snprintf(other, sizeof other, "%s", slash ? slash + 1 : name);
+        if (!(handle = dl_find(other)) &&
+            !(remove_version(other) && (handle = dl_find(other))))
             fail(name, "not loaded");
     } else
         handle = load(name);

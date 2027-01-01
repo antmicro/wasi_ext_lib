@@ -21,7 +21,7 @@ extern "C" {
 #ifndef SOCK_RAW
 #define SOCK_RAW 3
 #define SOCK_RDM 4
-#define SOCK_SEQPACKET 5
+#define SOCK_SEQPACKET 7 /* 5 is SOCK_DGRAM in wasi-libc */
 #endif
 #ifndef SO_REUSEADDR
 #define SO_REUSEADDR 2
