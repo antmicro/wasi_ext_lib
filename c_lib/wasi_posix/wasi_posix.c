@@ -46,6 +46,7 @@
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -1972,6 +1973,30 @@ int reboot(int command) {
     if (getpid() > 1)
         return neg(wasi_ext_kill(1, SIGKILL));
     return 0; /* init exits after this call */
+}
+
+/* /proc/version has "jswasi version <release> <time of the build>". Old kernels
+ * do not have this file, they get the same names as in wasi-libc. */
+int uname(struct utsname *u) {
+    *u = (struct utsname){"wasi", "(none)", "0.0.0", "0.0.0", "wasm32"};
+    char text[256], *next, *name, *release;
+    int e = errno;
+    int fd = __real_open("/proc/version", O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
+    if (fd >= 0)
+        close(fd);
+    errno = e;
+    if (n <= 0)
+        return 0;
+    text[n] = 0;
+    if ((name = strtok_r(text, " \n", &next)) && strtok_r(NULL, " \n", &next) &&
+        (release = strtok_r(NULL, " \n", &next))) {
+        next[strcspn(next, "\n")] = 0;
+        strlcpy(u->sysname, name, sizeof u->sysname);
+        strlcpy(u->release, release, sizeof u->release);
+        strlcpy(u->version, next, sizeof u->version);
+    }
+    return 0;
 }
 
 /* ---- kernel log, see sys/klog.h ---- */
