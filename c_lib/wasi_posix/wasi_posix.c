@@ -37,6 +37,7 @@
 #include <sys/reboot.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -1875,6 +1876,77 @@ int reboot(int command) {
     if (getpid() > 1)
         return neg(wasi_ext_kill(1, SIGKILL));
     return 0; /* init exits after this call */
+}
+
+/* ---- shared memory, see sys/shm.h ---- */
+int shmget(key_t key, size_t size, int flags) {
+    int id;
+    if (size > INT_MAX)
+        return fail(EINVAL);
+    int e = syscall_ints("shmget", &id, sizeof id,
+                         "{\"key\":%d,\"size\":%d,\"flags\":%d}", key,
+                         (int)size, flags);
+    return e ? fail(e) : id;
+}
+int shmctl(int id, int command, struct shmid_ds *s) {
+    int r[9];
+    if (command != IPC_STAT && command != IPC_RMID && command != IPC_SET)
+        return fail(EINVAL);
+    int e = syscall_ints("shmctl", r, sizeof r, "{\"id\":%d,\"isRemoval\":%s}",
+                         id, command == IPC_RMID ? "true" : "false");
+    if (e)
+        return fail(e);
+    if (command == IPC_STAT) {
+        *s = (struct shmid_ds){.shm_segsz = r[0],
+                               .shm_nattch = r[3],
+                               .shm_cpid = r[4],
+                               .shm_lpid = r[5],
+                               .shm_atime = r[6],
+                               .shm_dtime = r[7],
+                               .shm_ctime = r[8]};
+        s->shm_perm.__key = r[1];
+        s->shm_perm.mode = r[2];
+        s->shm_perm.uid = s->shm_perm.cuid = getuid();
+        s->shm_perm.gid = s->shm_perm.cgid = getgid();
+    }
+    return 0;
+}
+void *shmat(int id, const void *address, int flags) {
+    struct shmid_ds s;
+    if (shmctl(id, IPC_STAT, &s))
+        return (void *)-1;
+    if (address) { /* the program can not choose it */
+        fail(EINVAL);
+        return (void *)-1;
+    }
+    void *p = aligned_alloc(65536, (s.shm_segsz + 65535) & ~65535UL);
+    if (!p)
+        return (void *)-1;
+    int r[2];
+    int e = syscall_ints("shmat", r, sizeof r,
+                         "{\"id\":%d,\"address\":%u,\"isReadOnly\":%s}", id,
+                         (unsigned)(uintptr_t)p,
+                         flags & SHM_RDONLY ? "true" : "false");
+    if (e) {
+        free(p);
+        fail(e);
+        return (void *)-1;
+    }
+    return p;
+}
+int shmdt(const void *address) {
+    int e = syscall_ints("shmdt", NULL, 0, "{\"address\":%u}",
+                         (unsigned)(uintptr_t)address);
+    if (e)
+        return fail(e);
+    free((void *)address);
+    return 0;
+}
+key_t ftok(const char *path, int id) {
+    struct stat s;
+    if (stat(path, &s))
+        return -1;
+    return (s.st_ino & 0xffff) | (s.st_dev & 0xff) << 16 | (id & 0xffu) << 24;
 }
 
 int getdtablesize(void) { return sysconf(_SC_OPEN_MAX); }

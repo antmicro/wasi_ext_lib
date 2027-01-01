@@ -8,6 +8,7 @@ It implements functions that `wasi-libc` does not have with extended syscalls:
 - descriptors: `dup`, `dup2`, `pipe`, `fcntl`
 - terminals: `tcgetattr`, `tcsetattr`, `tcsetpgrp`, `openpty`, `login_tty`
 - Unix sockets of type `SOCK_STREAM`: `socketpair`, `bind`, `connect`, `sendmsg` with descriptors
+- shared memory: `shmget`, `shmat`, `shmdt`, `shmctl`
 - framebuffer: `mmap`, `msync` and `ioctl` of `/dev/fb0`
 - keyboard and mouse: `/dev/input/event*`, `/dev/input/mice` and the Linux console in raw mode
 - `select` with the `fd_set` of Linux
@@ -64,6 +65,16 @@ A mapping needs no changes in the program: its picture gets to the screen when t
 Pictures of other programs get to the mapping at the same time.
 `msync`, `FBIOPAN_DISPLAY` and `FBIO_WAITFORVSYNC` copy it immediately.
 All mappings in a process share one buffer. After a change to a bigger mode, unmap all of them before the next `mmap`.
+
+## Shared memory
+
+A segment that a program attaches is a copy in its own memory.
+Other processes get its changes when the program writes to a descriptor, sends a signal, starts a process or ends.
+The program gets changes of others after each call of the kernel.
+
+- Processes can use pipes, sockets or signals to take turns, like X11 programs with MIT-SHM. Locks in the segment do not work.
+- The kernel selects the address, so the second argument of `shmat` must be `NULL`.
+- Only the thread that attached a segment can exchange changes and detach it.
 
 ## Keyboard and mouse
 
