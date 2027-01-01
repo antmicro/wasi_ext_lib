@@ -23,5 +23,15 @@ typedef unsigned long long sigset_t;
 #define __DEFINED_struct_timeval
 #define __DEFINED_struct_timespec
 #define __DEFINED_struct_iovec
+#ifdef __WASI_POSIX_DYNAMIC__
+/* Shared libraries can not use the thread-local variable of ld-jswasi.so */
+#include <errno.h>
+#undef errno
+#ifdef __cplusplus
+extern "C"
+#endif
+int *__errno_location(void);
+#define errno (*__errno_location())
+#endif
 #endif
 #endif

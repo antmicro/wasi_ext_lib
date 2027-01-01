@@ -1231,6 +1231,9 @@ pid_t forkpty(int *master, char *name, const struct termios *t,
  * sigset_t has bit n - 1. */
 #define SIGBIT(s) (1ULL << ((s) - 1))
 
+#ifdef WASI_POSIX_DYNAMIC
+extern int __dl_events[3];
+#endif
 static unsigned handler_mask(int ignored) {
     unsigned m = 0;
     for (int s = 1; s < 32; s++)
@@ -1334,6 +1337,15 @@ static int interrupted(void) {
  * a handler never interrupts them. */
 void __sanitizer_cov_trace_pc(void) {
     static unsigned count;
+#ifdef WASI_POSIX_DYNAMIC
+    /* Load a library that a different thread has opened, before this thread can
+     * call a function in it, see dl.c */
+    static _Thread_local int libraries;
+    if (__atomic_load_n(&__dl_events[0], __ATOMIC_RELAXED) != libraries) {
+        libraries = __dl_events[0];
+        __wasi_sched_yield();
+    }
+#endif
     if (++count & 1023 || depth)
         return;
     int e = __wasi_sched_yield();

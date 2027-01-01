@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Antmicro <www.antmicro.com>
+#
+# SPDX-License-Identifier: Apache-2.0
+"""Changes linked WebAssembly files for the dynamic linker of jswasi.
+
+wasi-posix-dylink table FILE OUTPUT
+    Put each exported function into the function table. All modules have to use
+    the same number for the address of a function, and the module that defines
+    the function knows it. The custom section "jswasi.functions" has the
+    position of each exported function, in the order of exports.
+wasi-posix-dylink stub FILE OUTPUT
+    Make a shared library without code that has the exports of FILE, to link
+    programs with it.
+"""
+import os
+import sys
+
+FUNCTION, TABLE, MEMORY, GLOBAL, TAG = range(5)
+
+
+class Reader:
+    def __init__(self, data, pos=0):
+        self.data, self.pos = data, pos
+
+    def byte(self):
+        self.pos += 1
+        return self.data[self.pos - 1]
+
+    def number(self):
+        value = shift = 0
+        while True:
+            byte = self.byte()
+            value |= (byte & 127) << shift
+            shift += 7
+            if byte < 128:
+                return value
+
+    def bytes(self, size=None):
+        size = self.number() if size is None else size
+        self.pos += size
+        return self.data[self.pos - size : self.pos]
+
+    def limits(self):
+        flags = self.byte()
+        return flags, self.number(), self.number() if flags & 1 else None
+
+    def expression(self):
+        start = self.pos
+        while True:
+            opcode = self.byte()
+            if opcode == 0x0B:
+                return self.data[start : self.pos - 1]
+            if opcode in (0x23, 0x41, 0x42):
+                self.number()
+            elif opcode not in (0x6A, 0x6B):
+                raise ValueError(f"opcode {opcode:#x} in an offset")
+
+
+def number(value):
+    result = bytearray()
+    while True:
+        byte, value = value & 127, value >> 7
+        result.append(byte | (128 if value else 0))
+        if not value:
+            return bytes(result)
+
+
+def signed(value):
+    result = bytearray()
+    while True:
+        byte, value = value & 127, value >> 7
+        if (value == 0 and not byte & 64) or (value == -1 and byte & 64):
+            return bytes(result + bytes([byte]))
+        result.append(byte | 128)
+
+
+def vector(items):
+    return number(len(items)) + b"".join(items)
+
+
+def string(text):
+    return number(len(text)) + text
+
+
+def read_sections(path):
+    with open(path, "rb") as file:
+        data = file.read()
+    if data[:8] != b"\0asm\1\0\0\0":
+        sys.exit(f"{path}: not a WebAssembly file")
+    reader, sections = Reader(data, 8), []
+    while reader.pos < len(data):
+        sections.append([reader.byte(), reader.bytes()])
+    return sections
+
+
+def write_sections(path, sections):
+    with open(path, "wb") as file:
+        file.write(b"\0asm\1\0\0\0")
+        for identifier, data in sections:
+            file.write(bytes([identifier]) + string(data))
+    os.chmod(path, 0o755)
+
+
+def find(sections, identifier):
+    return next((s for s in sections if s[0] == identifier), None)
+
+
+def find_custom(sections, name):
+    return next((s for s in sections if s[0] == 0 and s[1].startswith(string(name))), None)
+
+
+def read_exports(sections):
+    section = find(sections, 7)
+    if section is None:
+        return []
+    reader = Reader(section[1])
+    return [(reader.bytes(), reader.byte(), reader.number()) for _ in range(reader.number())]
+
+
+def find_table_base(sections):
+    """Index of the imported global __table_base, None in a normal program"""
+    section = find(sections, 2)
+    reader, index, table_base, has_table = Reader(section[1]), 0, None, False
+    count = reader.number()
+    start = reader.pos
+    for _ in range(count):
+        reader.bytes()
+        name, kind = reader.bytes(), reader.byte()
+        if kind == FUNCTION:
+            reader.number()
+        elif kind == TABLE:
+            has_table = True
+            reader.byte()
+            reader.limits()
+        elif kind == MEMORY:
+            reader.limits()
+        elif kind == GLOBAL:
+            reader.bytes(2)
+            if name == b"__table_base":
+                table_base = index
+            index += 1
+        elif kind == TAG:
+            reader.byte()
+            reader.number()
+    # The linker omits the table if the library does not use it
+    if table_base is not None and not has_table:
+        table = string(b"env") + string(b"__indirect_function_table") + b"\1\x70\0\0"
+        section[1] = number(count + 1) + section[1][start:] + table
+    return table_base
+
+
+def add_functions(sections):
+    table_base = find_table_base(sections)
+    section = find(sections, 9)
+    segments, positions, size = [], {}, 0
+    if section is not None:
+        reader = Reader(section[1])
+        for _ in range(reader.number()):
+            if reader.byte() != 0:
+                raise ValueError("unknown type of an element segment")
+            offset = reader.expression()
+            functions = [reader.number() for _ in range(reader.number())]
+            segments.append([offset, functions])
+    if not segments:
+        if table_base is None:
+            raise ValueError("the program has no function table")
+        segments.append([b"\x23" + number(table_base), []])
+    if len(segments) != 1:
+        raise ValueError("more than one element segment")
+
+    offset, functions = segments[0]
+    start = 0
+    if table_base is None:
+        reader = Reader(offset, 1)
+        start = reader.number()
+    for index, function in enumerate(functions):
+        positions.setdefault(function, start + index)
+
+    result = []
+    for name, kind, index in read_exports(sections):
+        if kind != FUNCTION:
+            continue
+        if index not in positions:
+            positions[index] = start + len(functions)
+            functions.append(index)
+        result.append(number(positions[index]))
+
+    data = vector([b"\0" + offset + b"\x0b" + vector([number(f) for f in functions])])
+    if section is not None:
+        section[1] = data
+    else:
+        after = next((i for i, s in enumerate(sections) if s[0] in (12, 10, 11)), len(sections))
+        sections.insert(after, [9, data])
+    sections.append([0, string(b"jswasi.functions") + vector(result)])
+
+    end = start + len(functions)
+    if table_base is None:
+        table = find(sections, 4)
+        reader = Reader(table[1])
+        if reader.number() != 1:
+            raise ValueError("more than one table")
+        kind = reader.byte()
+        flags, minimum, maximum = reader.limits()
+        table[1] = number(1) + bytes([kind, 0]) + number(max(minimum, end))
+    else:
+        dylink = find_custom(sections, b"dylink.0")
+        reader = Reader(dylink[1])
+        reader.bytes()
+        data = string(b"dylink.0")
+        while reader.pos < len(dylink[1]):
+            kind, content = reader.byte(), reader.bytes()
+            if kind == 1:
+                info = Reader(content)
+                values = [info.number() for _ in range(4)]
+                values[2] = end
+                content = b"".join(map(number, values))
+            data += bytes([kind]) + string(content)
+        dylink[1] = data
+
+
+def make_stub(sections):
+    reader = Reader(find(sections, 1)[1])
+    types_data = find(sections, 1)[1]
+    types, imported, tags = [], [], []
+    imports = Reader(find(sections, 2)[1])
+    for _ in range(imports.number()):
+        imports.bytes()
+        imports.bytes()
+        kind = imports.byte()
+        if kind == FUNCTION:
+            imported.append(imports.number())
+        elif kind == TABLE:
+            imports.byte()
+            imports.limits()
+        elif kind == MEMORY:
+            imports.limits()
+        elif kind == GLOBAL:
+            imports.bytes(2)
+        elif kind == TAG:
+            imports.byte()
+            tags.append(imports.number())
+    reader = Reader(find(sections, 3)[1])
+    functions = imported + [reader.number() for _ in range(reader.number())]
+    section = find(sections, 13)
+    if section is not None:
+        reader = Reader(section[1])
+        for _ in range(reader.number()):
+            reader.byte()
+            tags.append(reader.number())
+
+    exports, indices, used_globals, used_tags = [], [], 0, []
+    hidden = (b"_start", b"memory", b"main", b"__main_argc_argv", b"__main_void", b"__original_main",
+              b"__memory_base", b"__table_base", b"__dso_handle")
+    for name, kind, index in read_exports(sections):
+        if name in hidden or name.startswith((b"__wasm_call", b"__wasm_init", b"__tls_")):
+            continue
+        if kind == FUNCTION:
+            exports.append(string(name) + bytes([FUNCTION]) + number(len(indices)))
+            indices.append(functions[index])
+        elif kind == GLOBAL and name != b"__stack_pointer":
+            exports.append(string(name) + bytes([GLOBAL]) + number(used_globals))
+            used_globals += 1
+        elif kind == TAG:
+            exports.append(string(name) + bytes([TAG]) + number(len(used_tags)))
+            used_tags.append(tags[index])
+    return [
+        [0, string(b"dylink.0") + b"\1" + string(b"\0\0\0\0")],
+        [1, types_data],
+        [3, vector(list(map(number, indices)))],
+        [13, vector([b"\0" + number(tag) for tag in used_tags])],
+        [6, vector([b"\x7f\0\x41\0\x0b"] * used_globals)],
+        [7, vector(exports)],
+        [10, vector([string(b"\0\0\x0b")] * len(indices))],
+    ]
+
+
+def main():
+    if len(sys.argv) != 4 or sys.argv[1] not in ("table", "stub"):
+        sys.exit(__doc__)
+    sections = read_sections(sys.argv[2])
+    try:
+        if sys.argv[1] == "stub":
+            sections = make_stub(sections)
+        else:
+            add_functions(sections)
+    except ValueError as error:
+        sys.exit(f"{sys.argv[2]}: {error}")
+    write_sections(sys.argv[3], sections)
+
+
+main()

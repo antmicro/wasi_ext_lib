@@ -57,6 +57,26 @@ Programs with threads have a shared memory with a limit of 1 GiB. Use `-Wl,--max
 - All threads have the same signal mask.
 - `vfork` changes the descriptors of the whole process until `exec*`, so other threads must not use the same descriptors at that time.
 
+## Shared libraries
+
+`make wasi_posix_dynamic` also makes `bin/wasi_posix/ld-jswasi.so`, which has the C and C++ library and the dynamic linker. It needs `wasm-opt` and Python 3.
+Put this file in `/usr/lib` of the root filesystem, and libraries in `/lib`, `/usr/lib`, `/usr/local/lib` or a directory of `LD_LIBRARY_PATH`.
+
+```sh
+$bin/wasi-posix-cc --dynamic -shared one.c -o libone.so
+$bin/wasi-posix-cc --dynamic program.c libone.so -o program
+```
+
+For C++, add `--driver-mode=g++ -fwasm-exceptions`. Exceptions can go from one library to another.
+Programs can open more libraries with `dlopen`. Running threads get them also.
+
+- Compile all objects with `--dynamic`. All files of a program have to be made with the same version of wasi-sdk.
+- These programs always have threads. `fork` fails with `ENOSYS`, but `vfork` and `wasi_posix_fork` work.
+- A library can not use a thread-local variable of a different library.
+- `dlclose` does not remove a library from memory. `RTLD_LOCAL` and `RTLD_NEXT` have no special effect.
+- The name of a library is its file name, `-soname` is ignored.
+- A thread loads the libraries of other threads when it calls a function or the kernel. A loop without calls must not wait for a pointer to a function of a new library.
+
 ## Framebuffer
 
 If the page provides a canvas, programs can draw in `/dev/fb0` with `write` or `mmap`, and use the requests from `linux/fb.h`.
