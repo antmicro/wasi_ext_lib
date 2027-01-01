@@ -608,6 +608,21 @@ __asm__(".globaltype __stack_pointer, i32\n"
 __attribute__((weak)) pid_t fork(void) { return fail(ENOSYS); }
 
 /* ---- locks ---- */
+#ifdef WASI_POSIX_DYNAMIC
+/* Load libraries that a different thread has opened and remove those that it has
+ * closed, before this thread can call a function in them, see dl.c */
+extern int __dl_state[4];
+void __dl_check(void) {
+    static _Thread_local int libraries;
+    if (__atomic_load_n(&__dl_state[0], __ATOMIC_ACQUIRE) != libraries) {
+        libraries = __dl_state[0];
+        __wasi_sched_yield();
+    }
+}
+#else
+#define __dl_check() (void)0
+#endif
+
 #ifdef _REENTRANT
 /* The kernel does not see that a thread waits for a lock, and would count the
  * time as CPU time. Other kernels ignore these requests. They must not use
@@ -623,8 +638,10 @@ static void set_waiting(int is_waiting) {
 int __real___wasilibc_futex_wait(volatile void *, int, int, int64_t);
 int __wrap___wasilibc_futex_wait(volatile void *p, int op, int value,
                                  int64_t timeout) {
-    if (__atomic_load_n((volatile int *)p, __ATOMIC_SEQ_CST) != value)
+    if (__atomic_load_n((volatile int *)p, __ATOMIC_SEQ_CST) != value) {
+        __dl_check();
         return __real___wasilibc_futex_wait(p, op, value, timeout);
+    }
     set_waiting(1);
     int r = __real___wasilibc_futex_wait(p, op, value, timeout);
     set_waiting(0);
@@ -634,8 +651,10 @@ void __real___wait(volatile int *, volatile int *, int, int);
 void __wrap___wait(volatile int *p, volatile int *waiters, int value, int priv) {
     /* Most locks are free again after a short time */
     for (int i = 0; i < 100; i++)
-        if (__atomic_load_n(p, __ATOMIC_SEQ_CST) != value)
+        if (__atomic_load_n(p, __ATOMIC_SEQ_CST) != value) {
+            __dl_check();
             return;
+        }
     set_waiting(1);
     __real___wait(p, waiters, value, priv);
     set_waiting(0);
@@ -1227,9 +1246,6 @@ int login_tty(int fd) {
  * sigset_t has bit n - 1. */
 #define SIGBIT(s) (1ULL << ((s) - 1))
 
-#ifdef WASI_POSIX_DYNAMIC
-extern int __dl_state[4];
-#endif
 static unsigned handler_mask(int ignored) {
     unsigned m = 0;
     for (int s = 1; s < 32; s++)
@@ -1333,15 +1349,7 @@ static int interrupted(void) {
  * a handler never interrupts them. */
 void __sanitizer_cov_trace_pc(void) {
     static unsigned count;
-#ifdef WASI_POSIX_DYNAMIC
-    /* Load a library that a different thread has opened, before this thread can
-     * call a function in it, see dl.c */
-    static _Thread_local int libraries;
-    if (__atomic_load_n(&__dl_state[0], __ATOMIC_RELAXED) != libraries) {
-        libraries = __dl_state[0];
-        __wasi_sched_yield();
-    }
-#endif
+    __dl_check();
     if (++count & 1023 || depth)
         return;
     int e = __wasi_sched_yield();

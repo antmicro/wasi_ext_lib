@@ -221,6 +221,14 @@ int __wrap___cxa_thread_atexit(void (*function)(void *), void *object, void *dso
     return __cxa_thread_atexit(function, object, dso);
 }
 
+/* The thread can get a pointer to a function from the one that had the lock */
+void __dl_check(void);
+int __wrap_pthread_mutex_lock(pthread_mutex_t *m) {
+    int result = pthread_mutex_lock(m);
+    __dl_check();
+    return result;
+}
+
 static pthread_mutex_t mutex = {{{PTHREAD_MUTEX_RECURSIVE}}};
 /* For fork() */
 void __dl_lock(void) {
