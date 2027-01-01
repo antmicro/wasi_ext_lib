@@ -36,6 +36,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -538,8 +539,14 @@ __asm__(".globaltype __stack_pointer, i32\n"
 __attribute__((weak)) pid_t fork(void) { return fail(ENOSYS); }
 
 /* ---- descriptors ---- */
+static int is_session_leader; /* since setsid() */
 int __wrap_open(const char *path, int flags, ...) {
-    int fd = __real_open(path, flags, 0666);
+    /* Old programs use the numbers 0, 1 and 2, these constants are different in
+     * wasi-libc */
+    static const int modes[] = {O_RDONLY, O_WRONLY, O_RDWR};
+    if (!(flags & O_ACCMODE) && (flags & 3) < 3)
+        flags = (flags & ~3) | modes[flags & 3];
+    int fd = __real_open(path, flags & ~O_NOCTTY, 0666);
     /* POSIX: the lowest free number. The shell needs it after close(0), the
      * kernel takes any. */
     int low = depth && fd > 0 ? free_fd(0) : -1;
@@ -551,7 +558,18 @@ int __wrap_open(const char *path, int flags, ...) {
             set_cloexec(low, 1);
         fd = low;
     }
-    return new_fd(fd);
+    fd = new_fd(fd);
+    /* Like in Linux, the first terminal that a session leader opens becomes the
+     * terminal of the session */
+    if (fd >= 0 && !(flags & O_NOCTTY) &&
+        (depth ? frames[depth - 1].session && frames[depth - 1].tty < 0
+               : is_session_leader)) {
+        int error = errno;
+        if (wasi_ext_isatty(fd) == 1 && !ioctl(fd, TIOCSCTTY, NULL))
+            is_session_leader = 0;
+        errno = error;
+    }
+    return fd;
 }
 int __wrap_close(int fd) {
     if (fd == ROOT_FD) /* programs close all descriptors before exec() */
@@ -955,6 +973,14 @@ int ioctl(int fd, int req, ...) {
         return neg(wasi_ext_ioctl(fd, _IOW(0x54, 0x22, 4), &none));
     case FIONREAD:
         return neg(wasi_ext_ioctl(fd, _IOR(0x54, 0x1b, 4), arg));
+    case TCGETS:
+        return tcgetattr(fd, arg);
+    case TCSETS:
+        return tcsetattr(fd, TCSANOW, arg);
+    case TCSETSW:
+        return tcsetattr(fd, TCSADRAIN, arg);
+    case TCSETSF:
+        return tcsetattr(fd, TCSAFLUSH, arg);
     case FIONBIO: {
         int flags = fcntl(fd, F_GETFL);
         flags = *(int *)arg ? flags | O_NONBLOCK : flags & ~O_NONBLOCK;
@@ -1495,7 +1521,10 @@ pid_t setsid(void) {
         return getpid();
     }
     int e = syscall_ints("setsid", NULL, 0, "{}");
-    return e ? fail(e) : getpid();
+    if (e)
+        return fail(e);
+    is_session_leader = 1;
+    return getpid();
 }
 pid_t getsid(pid_t p) {
     char path[32];
@@ -1541,6 +1570,23 @@ struct passwd *getpwuid(uid_t u) {
 struct passwd *getpwnam(const char *n) {
     struct passwd *p = getpwuid(0);
     return strcmp(p->pw_name, n) ? NULL : p;
+}
+/* The strings do not change */
+int getpwuid_r(uid_t u, struct passwd *p, char *buffer, size_t size,
+               struct passwd **result) {
+    struct passwd *found = getpwuid(u);
+    if (found)
+        *p = *found;
+    *result = found ? p : NULL;
+    return 0;
+}
+int getpwnam_r(const char *n, struct passwd *p, char *buffer, size_t size,
+               struct passwd **result) {
+    struct passwd *found = getpwnam(n);
+    if (found)
+        *p = *found;
+    *result = found ? p : NULL;
+    return 0;
 }
 struct group *getgrgid(gid_t g) {
     static struct group r = {"root", "", 0, NULL};
@@ -1831,6 +1877,80 @@ int reboot(int command) {
     return 0; /* init exits after this call */
 }
 
+int getdtablesize(void) { return sysconf(_SC_OPEN_MAX); }
+
+/* ---- select ---- */
+static int select_fds(int n, fd_set *r, fd_set *w, fd_set *e, int timeout) {
+    if (n < 0 || n > FD_SETSIZE)
+        return fail(EINVAL);
+    struct pollfd fds[n ? n : 1];
+    int count = 0;
+    for (int fd = 0; fd < n; fd++) {
+        short events = (r && FD_ISSET(fd, r) ? POLLIN : 0) |
+                       (w && FD_ISSET(fd, w) ? POLLOUT : 0);
+        if (events)
+            fds[count++] = (struct pollfd){fd, events};
+        else if (e && FD_ISSET(fd, e) && !fd_open(fd))
+            return fail(EBADF);
+    }
+    if (!count) { /* poll() of wasi-libc needs a descriptor */
+        if (timeout < 0)
+            return pause();
+        struct timespec t = {timeout / 1000, timeout % 1000 * 1000000};
+        if (nanosleep(&t, NULL))
+            return -1;
+    } else if (poll(fds, count, timeout) < 0)
+        return -1;
+    for (int i = 0; i < count; i++)
+        if (fds[i].revents & POLLNVAL)
+            return fail(EBADF);
+    if (r)
+        FD_ZERO(r);
+    if (w)
+        FD_ZERO(w);
+    if (e)
+        FD_ZERO(e);
+    int ready = 0;
+    for (int i = 0; i < count; i++) {
+        if (fds[i].events & POLLIN &&
+            fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+            FD_SET(fds[i].fd, r);
+            ready++;
+        }
+        if (fds[i].events & POLLOUT && fds[i].revents & (POLLOUT | POLLERR)) {
+            FD_SET(fds[i].fd, w);
+            ready++;
+        }
+    }
+    return ready;
+}
+static int milliseconds(time_t seconds, long nanoseconds) {
+    if (seconds >= INT_MAX / 1000)
+        return INT_MAX;
+    return seconds * 1000 + (nanoseconds + 999999) / 1000000;
+}
+int select(int n, fd_set *restrict r, fd_set *restrict w, fd_set *restrict e,
+           struct timeval *restrict t) {
+    if (t && (t->tv_sec < 0 || t->tv_usec < 0))
+        return fail(EINVAL);
+    return select_fds(n, r, w, e,
+                      t ? milliseconds(t->tv_sec, t->tv_usec * 1000) : -1);
+}
+int pselect(int n, fd_set *restrict r, fd_set *restrict w, fd_set *restrict e,
+            const struct timespec *restrict t, const sigset_t *restrict mask) {
+    sigset_t old;
+    if (mask)
+        sigprocmask(SIG_SETMASK, mask, &old);
+    int result =
+        select_fds(n, r, w, e, t ? milliseconds(t->tv_sec, t->tv_nsec) : -1);
+    if (mask) {
+        int error = errno;
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        errno = error;
+    }
+    return result;
+}
+
 /* ---- sockets: only AF_UNIX and SOCK_STREAM, there is no network ---- */
 static int socket_call(const char *op, int fd, const char *member, int *out,
                        size_t size) {
@@ -1877,8 +1997,8 @@ static int named_socket_call(const char *op, int fd, const struct sockaddr *a,
     if (n > offset)
         memcpy(name, (const char *)a + offset,
                n - offset < sizeof name ? n - offset : sizeof name - 1);
-    if (!*name)
-        return fail(EINVAL);
+    if (!*name) /* no abstract names, so nobody listens there */
+        return fail(!strcmp(op, "connect") ? ECONNREFUSED : EINVAL);
     if (absolute(name, path))
         return -1;
     FILE *m = open_memstream(&member, &size);
@@ -2038,6 +2158,9 @@ const char *gai_strerror(int e) { return "No network"; }
 struct hostent *gethostbyname(const char *name) {
     h_errno = NO_RECOVERY;
     return 0;
+}
+struct hostent *gethostbyaddr(const void *address, socklen_t n, int family) {
+    return gethostbyname(NULL);
 }
 struct servent *getservbyname(const char *name, const char *protocol) {
     return 0;

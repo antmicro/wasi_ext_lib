@@ -71,6 +71,7 @@ int getnameinfo(const struct sockaddr *, socklen_t, char *, socklen_t, char *,
                 socklen_t, int);
 struct hostent *gethostbyname(const char *);
 struct hostent *gethostbyaddr(const void *, socklen_t, int);
+struct hostent *gethostbyaddr(const void *, socklen_t, int);
 struct servent *getservbyname(const char *, const char *);
 struct servent *getservbyport(int, const char *);
 struct servent *getservent(void);

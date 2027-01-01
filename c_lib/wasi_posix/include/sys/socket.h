@@ -41,6 +41,9 @@ ssize_t recvmsg(int, struct msghdr *, int);
 #ifndef SOMAXCONN
 #define SOMAXCONN 128
 #endif
+#ifndef MSG_CTRUNC
+#define MSG_CTRUNC 0x0008
+#endif
 #ifndef MSG_DONTWAIT
 #define MSG_DONTWAIT 0x0040
 #endif

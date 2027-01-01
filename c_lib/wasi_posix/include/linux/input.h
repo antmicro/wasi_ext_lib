@@ -7,7 +7,7 @@
 #ifndef WASI_POSIX_LINUX_INPUT_H
 #define WASI_POSIX_LINUX_INPUT_H
 #include <linux/input-event-codes.h>
-#include <stdint.h>
+#include <linux/types.h>
 #include <sys/time.h>
 
 struct input_event {

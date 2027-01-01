@@ -10,6 +10,7 @@ It implements functions that `wasi-libc` does not have with extended syscalls:
 - Unix sockets of type `SOCK_STREAM`: `socketpair`, `bind`, `connect`, `sendmsg` with descriptors
 - framebuffer: `mmap`, `msync` and `ioctl` of `/dev/fb0`
 - keyboard and mouse: `/dev/input/event*`, `/dev/input/mice` and the Linux console in raw mode
+- `select` with the `fd_set` of Linux
 - files and mounts: `mkfifo`, `mkstemp`, `statfs`, `mount`, `getmntent`
 
 ## Usage

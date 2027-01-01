@@ -6,7 +6,7 @@
 /* The part of the Linux framebuffer interface that jswasi supports */
 #ifndef WASI_POSIX_LINUX_FB_H
 #define WASI_POSIX_LINUX_FB_H
-#include <stdint.h>
+#include <linux/types.h>
 
 #define FBIOGET_VSCREENINFO 0x4600
 #define FBIOPUT_VSCREENINFO 0x4601
@@ -39,6 +39,11 @@
 #define FB_ACTIVATE_VBL 16
 #define FB_ACTIVATE_ALL 64
 #define FB_ACTIVATE_FORCE 128
+
+#define FB_CHANGE_CMAP_VBL 32
+
+#define FB_SYNC_HOR_HIGH_ACT 1
+#define FB_SYNC_VERT_HIGH_ACT 2
 
 #define FB_VMODE_NONINTERLACED 0
 #define FB_VMODE_INTERLACED 1

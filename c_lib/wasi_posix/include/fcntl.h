@@ -12,7 +12,22 @@
 #ifndef F_DUPFD_CLOEXEC
 #define F_DUPFD_CLOEXEC 1030
 #endif
-#ifndef O_NOCTTY
-#define O_NOCTTY 0
+/* The kernel has no asynchronous I/O, the flag has no effect */
+#ifndef O_ASYNC
+#define O_ASYNC 0
+#define FASYNC O_ASYNC
 #endif
+#ifndef F_SETOWN
+#define F_SETOWN 8
+#define F_GETOWN 9
+#endif
+#ifndef O_NDELAY
+#define O_NDELAY O_NONBLOCK
+#endif
+#ifndef FNDELAY
+#define FNDELAY O_NONBLOCK
+#endif
+/* Only open() of this library uses it */
+#undef O_NOCTTY
+#define O_NOCTTY 0x00200000
 #endif
