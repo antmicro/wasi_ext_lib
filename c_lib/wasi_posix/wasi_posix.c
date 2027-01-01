@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
+#include <linux/fb.h>
 #include <mntent.h>
 #include <netdb.h>
 #include <net/if.h>
@@ -28,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/resource.h>
@@ -729,6 +731,98 @@ int tcgetattr(int fd, struct termios *t) {
 int tcsetattr(int fd, int a, const struct termios *t) {
     return tty_check(fd) ? -1 : neg(wasi_ext_tcsetattr(fd, a, t));
 }
+/* ---- framebuffer ----
+ * A mapping of /dev/fb0 is an ordinary buffer. The kernel copies its changes to
+ * the screen once for each refresh, when the program calls the kernel or waits.
+ * The numbers of requests in Linux do not have the direction and the size of
+ * the data, but the kernel needs them. */
+#define FB_IOCTL(request, direction, type)                                     \
+    direction(0x46, (request) & 0xff, sizeof(type))
+static char *fb_memory; /* the kernel supports one mapping in a process */
+static size_t fb_length;
+static void fb_copy(void) {
+    if (fb_memory)
+        syscall_ints("framebuffer_copy", NULL, 0, "{}");
+}
+static int is_fb(int fd) {
+    struct stat st;
+    return !fstat(fd, &st) && S_ISCHR(st.st_mode) && !__wrap_isatty(fd) &&
+           !wasi_ext_ioctl(fd, FB_IOCTL(FBIOGET_FSCREENINFO, _IOR,
+                                        struct fb_fix_screeninfo),
+                           &(struct fb_fix_screeninfo){0});
+}
+static int fb_ioctl(int fd, unsigned req, void *arg) {
+    switch (req) {
+    case FBIOGET_VSCREENINFO:
+        req = FB_IOCTL(req, _IOR, struct fb_var_screeninfo);
+        break;
+    case FBIOPUT_VSCREENINFO:
+        req = FB_IOCTL(req, _IOWR, struct fb_var_screeninfo);
+        break;
+    case FBIOGET_FSCREENINFO:
+        req = FB_IOCTL(req, _IOR, struct fb_fix_screeninfo);
+        break;
+    case FBIOPAN_DISPLAY:
+        req = FB_IOCTL(req, _IOW, struct fb_var_screeninfo);
+        break;
+    case FBIOBLANK: { /* the argument is a number */
+        int blank = (int)(intptr_t)arg;
+        return neg(wasi_ext_ioctl(fd, FB_IOCTL(req, _IOW, int), &blank));
+    }
+    case FBIO_WAITFORVSYNC: {
+        int screen = 0;
+        fb_copy();
+        return neg(wasi_ext_ioctl(fd, FB_IOCTL(req, _IOW, int), &screen));
+    }
+    default: /* there is no color map */
+        return fail(EINVAL);
+    }
+    int e = wasi_ext_ioctl(fd, req, arg);
+    if (!e && (req & 0xff) == (FBIOPAN_DISPLAY & 0xff))
+        fb_copy();
+    return neg(e);
+}
+
+void *__real_mmap(void *, size_t, int, int, int, off_t);
+int __real_munmap(void *, size_t);
+void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd,
+                  off_t offset) {
+    if (flags & MAP_ANON || !(flags & MAP_SHARED) || !is_fb(fd))
+        return __real_mmap(addr, len, prot, flags, fd, offset);
+    if (offset || flags & MAP_FIXED) {
+        fail(EINVAL);
+        return MAP_FAILED;
+    }
+    char *p = aligned_alloc(65536, (len + 65535) & ~65535UL);
+    if (!p)
+        return MAP_FAILED;
+    int e = syscall_ints("framebuffer_map", NULL, 0,
+                         "{\"address\":%u,\"length\":%u}", (unsigned)(size_t)p,
+                         (unsigned)len);
+    if (e) {
+        free(p);
+        fail(e);
+        return MAP_FAILED;
+    }
+    fb_length = len;
+    return fb_memory = p;
+}
+int __wrap_munmap(void *addr, size_t len) {
+    if (!addr || addr != fb_memory)
+        return __real_munmap(addr, len);
+    syscall_ints("framebuffer_unmap", NULL, 0, "{}");
+    fb_memory = NULL;
+    free(addr);
+    return 0;
+}
+int msync(void *addr, size_t len, int flags) {
+    if (!fb_memory || (char *)addr < fb_memory ||
+        (char *)addr >= fb_memory + fb_length)
+        return fail(ENOSYS); /* mappings of files are copies */
+    fb_copy();
+    return 0;
+}
+
 int ioctl(int fd, int req, ...) {
     va_list ap;
     va_start(ap, req);
@@ -766,6 +860,15 @@ int ioctl(int fd, int req, ...) {
     case TIOCGPTN:
     case TIOCSPTLCK:
         return tty_check(fd) ? -1 : neg(wasi_ext_ioctl(fd, req, arg));
+    case FBIOGET_VSCREENINFO:
+    case FBIOPUT_VSCREENINFO:
+    case FBIOGET_FSCREENINFO:
+    case FBIOGETCMAP:
+    case FBIOPUTCMAP:
+    case FBIOPAN_DISPLAY:
+    case FBIOBLANK:
+    case FBIO_WAITFORVSYNC:
+        return is_fb(fd) ? fb_ioctl(fd, req, arg) : fail(ENOTTY);
     }
     return fail(ENOTTY);
 }

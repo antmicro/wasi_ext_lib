@@ -8,6 +8,7 @@ It implements functions that `wasi-libc` does not have with extended syscalls:
 - descriptors: `dup`, `dup2`, `pipe`, `fcntl`
 - terminals: `tcgetattr`, `tcsetattr`, `tcsetpgrp`, `openpty`, `login_tty`
 - Unix sockets of type `SOCK_STREAM`: `socketpair`, `bind`, `connect`, `sendmsg` with descriptors
+- framebuffer: `mmap`, `msync` and `ioctl` of `/dev/fb0`
 - files and mounts: `mkfifo`, `mkstemp`, `statfs`, `mount`, `getmntent`
 
 ## Usage
@@ -51,6 +52,15 @@ Programs with threads have a shared memory with a limit of 1 GiB. Use `-Wl,--max
 - Any thread can run a signal handler. A thread that waits for another thread, for instance in `pthread_join`, does not run it.
 - All threads have the same signal mask.
 - `vfork` changes the descriptors of the whole process until `exec*`, so other threads must not use the same descriptors at that time.
+
+## Framebuffer
+
+If the page provides a canvas, programs can draw in `/dev/fb0` with `write` or `mmap`, and use the requests from `linux/fb.h`.
+There is one mode, 32 bits per pixel, without a color map.
+
+A mapping needs no changes in the program: its picture gets to the screen when the program calls the kernel, waits, or at the start of its functions, at most once for each refresh of the screen.
+`msync`, `FBIOPAN_DISPLAY` and `FBIO_WAITFORVSYNC` copy it immediately.
+A process can have one mapping of the framebuffer. It does not see what other processes draw later.
 
 ## Differences from POSIX
 
