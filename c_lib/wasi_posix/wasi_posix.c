@@ -171,13 +171,21 @@ jmp_buf *wasi_posix_vfork_enter(void) {
 }
 pid_t wasi_posix_vfork_pid(void) { return last_pid; }
 
+/* fd is a copy that vfork() keeps for the parent */
+static int is_copy(int fd) {
+    for (int d = 0; d < depth; d++)
+        for (int i = 0; i < frames[d].n; i++)
+            if (fd >= 0 && frames[d].fds[i].copy == fd)
+                return 1;
+    return 0;
+}
 /* call before the "child" changes fd */
 static void save_fd(int fd) {
     if (!depth || fd < 0)
         return;
     struct frame *f = &frames[depth - 1];
     for (int i = 0; i < f->n; i++)
-        if (f->fds[i].fd == fd || f->fds[i].copy == fd)
+        if (f->fds[i].fd == fd)
             return;
     struct saved_fd s = {fd, -1, 0};
     if (fd_open(fd)) {
@@ -695,7 +703,7 @@ int __wrap_open(const char *path, int flags, ...) {
     return fd;
 }
 int __wrap_close(int fd) {
-    if (fd == ROOT_FD) /* programs close all descriptors before exec() */
+    if (fd == ROOT_FD || is_copy(fd)) /* programs close all before exec() */
         return fail(EBADF);
     save_fd(fd);
     return __real_close(fd);
