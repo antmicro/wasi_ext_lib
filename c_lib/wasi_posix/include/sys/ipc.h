@@ -7,6 +7,10 @@
 #define WASI_POSIX_SYS_IPC_H
 #include <sys/types.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define IPC_PRIVATE ((key_t)0)
 #define IPC_CREAT 01000
 #define IPC_EXCL 02000
@@ -29,4 +33,7 @@ struct ipc_perm {
 };
 
 key_t ftok(const char *, int);
+#ifdef __cplusplus
+}
+#endif
 #endif

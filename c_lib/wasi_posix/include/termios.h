@@ -7,6 +7,10 @@
 #define WASI_POSIX_TERMIOS_H
 #include <sys/types.h>
 #include <third_party/termios/termios.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 int tcgetattr(int, struct termios *);
 int tcsetattr(int, int, const struct termios *);
 int tcflush(int, int);
@@ -48,5 +52,8 @@ int cfsetspeed(struct termios *, speed_t);
 #ifndef CBAUD
 #define CBAUD 0010017
 #define CBAUDEX 0010000
+#endif
+#ifdef __cplusplus
+}
 #endif
 #endif

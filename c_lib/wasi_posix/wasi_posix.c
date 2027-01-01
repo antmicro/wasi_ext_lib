@@ -539,6 +539,41 @@ __asm__(".globaltype __stack_pointer, i32\n"
         "end_function\n");
 __attribute__((weak)) pid_t fork(void) { return fail(ENOSYS); }
 
+/* ---- locks ---- */
+#ifdef _REENTRANT
+/* The kernel does not see that a thread waits for a lock, and would count the
+ * time as CPU time. Other kernels ignore these requests. They must not use
+ * malloc(), because it also has a lock. */
+#define REQUEST(name) "!{\"command\":\"" name "\",\"buf_len\":0,\"buf_ptr\":\"0x0\"}"
+static void set_waiting(int is_waiting) {
+    uint8_t out;
+    size_t n;
+    (void)!__wasi_path_readlink(
+        3, is_waiting ? REQUEST("thread_wait") : REQUEST("thread_continue"),
+        &out, 0, &n);
+}
+int __real___wasilibc_futex_wait(volatile void *, int, int, int64_t);
+int __wrap___wasilibc_futex_wait(volatile void *p, int op, int value,
+                                 int64_t timeout) {
+    if (__atomic_load_n((volatile int *)p, __ATOMIC_SEQ_CST) != value)
+        return __real___wasilibc_futex_wait(p, op, value, timeout);
+    set_waiting(1);
+    int r = __real___wasilibc_futex_wait(p, op, value, timeout);
+    set_waiting(0);
+    return r;
+}
+void __real___wait(volatile int *, volatile int *, int, int);
+void __wrap___wait(volatile int *p, volatile int *waiters, int value, int priv) {
+    /* Most locks are free again after a short time */
+    for (int i = 0; i < 100; i++)
+        if (__atomic_load_n(p, __ATOMIC_SEQ_CST) != value)
+            return;
+    set_waiting(1);
+    __real___wait(p, waiters, value, priv);
+    set_waiting(0);
+}
+#endif
+
 /* ---- descriptors ---- */
 static int is_session_leader; /* since setsid() */
 int __wrap_open(const char *path, int flags, ...) {
@@ -1876,6 +1911,23 @@ int reboot(int command) {
     if (getpid() > 1)
         return neg(wasi_ext_kill(1, SIGKILL));
     return 0; /* init exits after this call */
+}
+
+/* ---- kernel log, see sys/klog.h ---- */
+int klogctl(int type, char *buf, int size) {
+    int n;
+    if (type < 0 || type > 10 || size < 0 || (!buf && (type == 3 || type == 4)))
+        return fail(EINVAL);
+    int *out = malloc(size + sizeof n); /* the length and the text */
+    if (!out)
+        return -1;
+    int e = syscall_ints("klogctl", out, size + sizeof n,
+                         "{\"type\":%d,\"size\":%d}", type, size);
+    n = e ? 0 : *out;
+    if (!e && (type == 3 || type == 4))
+        memcpy(buf, out + 1, n);
+    free(out);
+    return e ? fail(e) : n;
 }
 
 /* ---- shared memory, see sys/shm.h ---- */

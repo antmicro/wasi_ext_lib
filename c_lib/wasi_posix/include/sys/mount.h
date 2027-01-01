@@ -6,6 +6,10 @@
 #ifndef _SYS_MOUNT_H
 #define _SYS_MOUNT_H
 #include <sys/ioctl.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 /* jswasi ignores all flags */
 #define MS_RDONLY 1
 #define MS_NOSUID 2
@@ -33,4 +37,7 @@ int mount(const char *, const char *, const char *, unsigned long,
           const void *);
 int umount(const char *);
 int umount2(const char *, int);
+#ifdef __cplusplus
+}
+#endif
 #endif

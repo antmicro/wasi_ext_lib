@@ -42,7 +42,8 @@ wasi_posix_lib_flags := -Wno-macro-redefined -Wno-unused-result
 wasi_posix_fork_config := -e 's/legacy-eh=false/legacy-eh=true/' \
 	-e '$$a $$-Wl,--wrap=__main_void'
 wasi_posix_threads_config := -e '$$a --target=wasm32-wasip1-threads\n-pthread' \
-	-e '$$a -Wl,--max-memory=1073741824\n$$-Wl,--import-memory,--export-memory'
+	-e '$$a -Wl,--max-memory=1073741824\n$$-Wl,--import-memory,--export-memory' \
+	-e '$$a $$-Wl,--wrap=__wait\n$$-Wl,--wrap=__wasilibc_futex_wait'
 
 # $(1): suffix of the names, $(2): options of sed for the configuration file,
 # $(3): target, $(4): sources

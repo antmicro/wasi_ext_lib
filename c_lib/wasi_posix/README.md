@@ -8,6 +8,7 @@ It implements functions that `wasi-libc` does not have with extended syscalls:
 - descriptors: `dup`, `dup2`, `pipe`, `fcntl`
 - terminals: `tcgetattr`, `tcsetattr`, `tcsetpgrp`, `openpty`, `login_tty`
 - Unix sockets of type `SOCK_STREAM`: `socketpair`, `bind`, `connect`, `sendmsg` with descriptors
+- messages of the kernel: `klogctl`
 - shared memory: `shmget`, `shmat`, `shmdt`, `shmctl`
 - framebuffer: `mmap`, `msync` and `ioctl` of `/dev/fb0`
 - keyboard and mouse: `/dev/input/event*`, `/dev/input/mice` and the Linux console in raw mode
@@ -82,7 +83,7 @@ If the page provides an element for input, there are:
 
 - `/dev/input/event0` (keyboard) and `/dev/input/event1` (mouse), with the requests from `linux/input.h`
 - `/dev/input/mice`, a PS/2 mouse, also with the wheel
-- `/dev/tty0` and `/dev/tty1`: the Linux console with the requests from `linux/kd.h` and `linux/vt.h`. It gives characters or, in raw modes, codes of keys. It does not show text.
+- `/dev/tty0` and `/dev/tty1`: the Linux console with the requests from `linux/kd.h` and `linux/vt.h`. It gives characters or, in raw modes, codes of keys. Its text is on the framebuffer.
 
 The time of an event is from `CLOCK_REALTIME`.
 

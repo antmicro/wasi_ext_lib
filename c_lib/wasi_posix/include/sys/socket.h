@@ -5,7 +5,19 @@
  */
 #ifndef WASI_POSIX_SYS_SOCKET_H
 #define WASI_POSIX_SYS_SOCKET_H
+#include <sys/types.h>
+/* The one from wasi-libc is smaller than struct sockaddr_un */
+#define __wasilibc___struct_sockaddr_storage_h
+#include <__typedef_sa_family_t.h>
+struct sockaddr_storage {
+    __attribute__((aligned(16))) sa_family_t ss_family;
+    char __ss_data[126];
+};
 #include_next <sys/socket.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 #ifndef SOCK_RAW
 #define SOCK_RAW 3
 #define SOCK_RDM 4
@@ -93,4 +105,7 @@ int getpeername(int, struct sockaddr *, socklen_t *);
 ssize_t sendto(int, const void *, size_t, int, const struct sockaddr *,
                socklen_t);
 ssize_t recvfrom(int, void *, size_t, int, struct sockaddr *, socklen_t *);
+#ifdef __cplusplus
+}
+#endif
 #endif

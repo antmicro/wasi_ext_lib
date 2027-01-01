@@ -7,6 +7,10 @@
 #define _GRP_H
 #include <sys/types.h>
 #include <stdio.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 struct group {
     char *gr_name, *gr_passwd;
     gid_t gr_gid;
@@ -19,4 +23,7 @@ void setgrent(void);
 void endgrent(void);
 int initgroups(const char *, gid_t);
 int getgrouplist(const char *, gid_t, gid_t *, int *);
+#ifdef __cplusplus
+}
+#endif
 #endif

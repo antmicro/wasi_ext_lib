@@ -6,6 +6,10 @@
 #ifndef WASI_POSIX_STDLIB_H
 #define WASI_POSIX_STDLIB_H
 #include_next <stdlib.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 int mkstemp(char *);
 int mkstemps(char *, int);
 char *mkdtemp(char *);
@@ -17,4 +21,7 @@ int grantpt(int);
 int unlockpt(int);
 char *ptsname(int);
 int ptsname_r(int, char *, size_t);
+#ifdef __cplusplus
+}
+#endif
 #endif

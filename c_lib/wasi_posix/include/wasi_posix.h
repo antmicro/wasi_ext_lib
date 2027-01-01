@@ -11,6 +11,10 @@
 #include <sys/types.h>
 #include <sys/sysinfo.h> /* programs include it only if __linux__ is defined */
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct timeval;
 struct timespec;
 
@@ -33,4 +37,7 @@ char *getpass(const char *);
 char *getlogin(void);
 void tzset(void);
 
+#ifdef __cplusplus
+}
+#endif
 #endif

@@ -10,6 +10,10 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct addrinfo {
     int ai_flags, ai_family, ai_socktype, ai_protocol;
     socklen_t ai_addrlen;
@@ -82,4 +86,7 @@ struct netent *getnetbyaddr(uint32_t, int);
 struct protoent *getprotobyname(const char *);
 struct protoent *getprotobynumber(int);
 
+#ifdef __cplusplus
+}
+#endif
 #endif

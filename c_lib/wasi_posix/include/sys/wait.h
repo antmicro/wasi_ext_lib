@@ -6,6 +6,10 @@
 #ifndef _SYS_WAIT_H
 #define _SYS_WAIT_H
 #include <sys/types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 #define WNOHANG 1
 #define WUNTRACED 2
 #define WCONTINUED 8
@@ -19,4 +23,7 @@
 #define WIFSIGNALED(s) (((s) & 0xffff) - 1U < 0xffu)
 pid_t wait(int *);
 pid_t waitpid(pid_t, int *, int);
+#ifdef __cplusplus
+}
+#endif
 #endif

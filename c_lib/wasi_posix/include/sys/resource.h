@@ -6,6 +6,10 @@
 #ifndef WASI_POSIX_SYS_RESOURCE_H
 #define WASI_POSIX_SYS_RESOURCE_H
 #include_next <sys/resource.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 typedef unsigned long long rlim_t;
 struct rlimit {
     rlim_t rlim_cur, rlim_max;
@@ -24,4 +28,7 @@ int getrlimit(int, struct rlimit *);
 int setrlimit(int, const struct rlimit *);
 int getpriority(int, unsigned);
 int setpriority(int, unsigned, int);
+#ifdef __cplusplus
+}
+#endif
 #endif

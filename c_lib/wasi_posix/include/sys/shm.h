@@ -9,6 +9,10 @@
 #include <sys/ipc.h>
 #include <time.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define SHM_R 0400
 #define SHM_W 0200
 #define SHM_RDONLY 010000
@@ -34,4 +38,7 @@ int shmget(key_t, size_t, int);
 void *shmat(int, const void *, int);
 int shmdt(const void *);
 int shmctl(int, int, struct shmid_ds *);
+#ifdef __cplusplus
+}
+#endif
 #endif
