@@ -548,18 +548,30 @@ void __wrap_free(void *p) {
 #define end_copy() (void)0
 #endif
 
+#ifdef WASI_POSIX_DYNAMIC
+/* See dl.c: no other thread is in dlopen() or dlclose() during the copy, because
+ * the child could not use them */
+void __dl_lock(void);
+void __dl_unlock(void);
+#else
+#define __dl_lock() (void)0
+#define __dl_unlock() (void)0
+#endif
+
 pid_t wasi_posix_fork(void (*child)(void *), void *arg) {
     struct fork_state s = {child, arg, TLS_BASE};
     int pid;
     if (depth)
         return fail(ENOSYS); /* not in the "child" of vfork() */
     signals_init();
+    __dl_lock();
     LOCK();
     start_copy();
     int e = syscall_ints("fork", &pid, sizeof pid, "{\"arg\":%d}",
                          (int)(intptr_t)&s);
     end_copy();
     UNLOCK();
+    __dl_unlock();
     return e ? fail(e) : pid;
 }
 /* fork.c replaces the weak functions */
@@ -573,6 +585,7 @@ __attribute__((used)) static void fork_child(int pid, struct fork_state *s) {
     pending = 0;
     end_copy();
     UNLOCK();
+    __dl_unlock();
     wasi_posix_call_child(s->child, s->arg);
     exit(0);
 }

@@ -222,6 +222,15 @@ int __wrap___cxa_thread_atexit(void (*function)(void *), void *object, void *dso
 }
 
 static pthread_mutex_t mutex = {{{PTHREAD_MUTEX_RECURSIVE}}};
+/* For fork() */
+void __dl_lock(void) {
+    pthread_mutex_lock(&mutex);
+    pthread_mutex_lock(&exit_mutex);
+}
+void __dl_unlock(void) {
+    pthread_mutex_unlock(&exit_mutex);
+    pthread_mutex_unlock(&mutex);
+}
 static _Thread_local char message[256];
 static _Thread_local int has_message;
 
