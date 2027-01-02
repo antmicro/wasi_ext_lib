@@ -57,6 +57,7 @@
 #include <wasi_ext_lib.h>
 
 extern int __real_open(const char *, int, ...);
+extern int __real_gethostname(char *, size_t);
 extern int __real_close(int);
 extern int __real_chdir(const char *);
 extern int __real_fcntl(int, int, ...);
@@ -2098,10 +2099,33 @@ int reboot(int command) {
     return 0; /* init exits after this call */
 }
 
+/* The first line of /etc/hostname, 0: there is no such file. */
+static int host_name(char *name, size_t size) {
+    char text[HOST_NAME_MAX + 1];
+    int e = errno;
+    int fd = __real_open("/etc/hostname", O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
+    if (fd >= 0)
+        close(fd);
+    errno = e;
+    if (n <= 0)
+        return 0;
+    text[n] = 0;
+    text[strcspn(text, " \t\r\n")] = 0;
+    if (*text && size)
+        strlcpy(name, text, size);
+    return *text != 0;
+}
+
+int __wrap_gethostname(char *name, size_t size) {
+    return host_name(name, size) ? 0 : __real_gethostname(name, size);
+}
+
 /* /proc/version has "jswasi version <release> <time of the build>". Old kernels
  * do not have this file, they get the same names as in wasi-libc. */
 int uname(struct utsname *u) {
     *u = (struct utsname){"wasi", "(none)", "0.0.0", "0.0.0", "wasm32"};
+    host_name(u->nodename, sizeof u->nodename);
     char text[256], *next, *name, *release;
     int e = errno;
     int fd = __real_open("/proc/version", O_RDONLY);

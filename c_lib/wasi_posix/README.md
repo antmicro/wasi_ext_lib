@@ -8,7 +8,7 @@ It implements functions that `wasi-libc` does not have with extended syscalls:
 - descriptors: `dup`, `dup2`, `pipe`, `fcntl`
 - terminals: `tcgetattr`, `tcsetattr`, `tcsetpgrp`, `openpty`, `login_tty`
 - Unix sockets of type `SOCK_STREAM` and `SOCK_SEQPACKET`: `socketpair`, `bind`, `connect`, `sendmsg` with descriptors
-- messages and version of the kernel: `klogctl`, `uname`
+- messages and version of the kernel: `klogctl`, `uname`, `gethostname` (from `/etc/hostname`)
 - shared memory: `shmget`, `shmat`, `shmdt`, `shmctl`
 - framebuffer: `mmap`, `msync` and `ioctl` of `/dev/fb0`
 - keyboard and mouse: `/dev/input/event*`, `/dev/input/mice` and the Linux console in raw mode
