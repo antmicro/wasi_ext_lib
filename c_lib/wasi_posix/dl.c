@@ -288,8 +288,8 @@ static int remove_version(char *name) {
     return 1;
 }
 static int is_c_library(const char *name) {
-    static const char *const names[] = {"libc", "libm", "libdl", "libpthread",
-                                        "librt"};
+    static const char *const names[] = {"libc",       "libm",  "libdl",
+                                        "libpthread", "librt", "libutil"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
         size_t size = strlen(names[i]);
         if (!strncmp(name, names[i], size) && !strcmp(name + size, ".so"))

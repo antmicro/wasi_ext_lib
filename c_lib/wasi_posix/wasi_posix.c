@@ -1080,6 +1080,10 @@ int __wrap_munmap(void *addr, size_t len) {
     fb_memory = NULL;
     return 0;
 }
+/* The kernel has no file locks, so this only looks at the descriptor. A program
+ * cannot find another program that uses the same file. */
+int flock(int fd, int operation) { return fcntl(fd, F_GETFD) < 0 ? -1 : 0; }
+
 int msync(void *addr, size_t len, int flags) {
     if (!in_fb(addr))
         return fail(ENOSYS); /* mappings of files are copies */
@@ -1278,8 +1282,12 @@ int openpty(int *master, int *slave, char *name, const struct termios *t,
         close(m);
         return -1;
     }
-    if (t)
-        tcsetattr(sl, TCSANOW, t);
+    if (t) {
+        /* The driver of Linux sets these flags always */
+        struct termios mode = *t;
+        mode.c_cflag |= CS8 | CREAD;
+        tcsetattr(sl, TCSANOW, &mode);
+    }
     if (w)
         ioctl(sl, TIOCSWINSZ, w);
     if (name)
